@@ -32,6 +32,13 @@ jobs:
   fetch-trending:
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    env:
+      # This repository uses the SHA-256 object format (created via GitHub web).
+      # actions/checkout inits with sha1 by default, so the fetch fails with
+      # "mismatched algorithms: client sha1; server sha256" (actions/checkout#1843).
+      # GIT_DEFAULT_HASH makes the runner's git init as sha256 to match.
+      # Remove once actions/checkout supports sha256 natively (actions/checkout#1945).
+      GIT_DEFAULT_HASH: sha256
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
