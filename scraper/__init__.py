@@ -1,0 +1,1 @@
+"""GitHub Trending scraper package."""
