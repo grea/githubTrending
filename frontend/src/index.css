@@ -1,0 +1,68 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  body {
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC",
+      "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+  }
+
+  :where(a, button, input, select, textarea, summary):focus-visible {
+    outline: 2px solid #2563eb;
+    outline-offset: 2px;
+  }
+
+  input[type="checkbox"],
+  progress {
+    accent-color: #2563eb;
+  }
+}
+
+/* Native details disclosure styling and progressive-enhancement animation */
+details.readme-disclosure > summary {
+  list-style: none;
+}
+
+details.readme-disclosure > summary::-webkit-details-marker {
+  display: none;
+}
+
+details.readme-disclosure > summary::before {
+  content: "";
+  display: inline-block;
+  width: 0.55rem;
+  height: 0.55rem;
+  border-right: 2px solid currentColor;
+  border-bottom: 2px solid currentColor;
+  transform: rotate(-45deg);
+  margin-inline-end: 0.6rem;
+  flex-shrink: 0;
+}
+
+details.readme-disclosure[open] > summary::before {
+  transform: rotate(45deg);
+}
+
+details.readme-disclosure::details-content {
+  interpolate-size: allow-keywords;
+  overflow: clip;
+  contain: layout;
+}
+
+details.readme-disclosure:not([open])::details-content {
+  block-size: 0;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  details.readme-disclosure > summary::before {
+    transition: transform 0.2s ease;
+  }
+
+  details.readme-disclosure::details-content {
+    transition: block-size, content-visibility, display;
+    transition-duration: 0.25s;
+    transition-timing-function: ease-in-out;
+    transition-behavior: allow-discrete;
+  }
+}
