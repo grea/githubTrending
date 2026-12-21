@@ -187,6 +187,17 @@ class TestPhase6StartupScript(unittest.TestCase):
             self.assertIn("不是 Git 仓库", res.stdout)
             self.assertIn("环境检查完成", res.stdout)
 
+    def test_prod_preview_subcommand_and_backend_port_proxy(self) -> None:
+        script_text = START_SCRIPT.read_text(encoding="utf-8")
+        self.assertIn('export BACKEND_PORT="${BACKEND_PORT:-8000}"', script_text)
+        self.assertIn('exec node "${VITE_BIN}" preview', script_text)
+
+        vite_config = (PROJECT_ROOT / "frontend" / "vite.config.ts").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("process.env.BACKEND_PORT", vite_config)
+        self.assertIn("preview:", vite_config)
+
 
 if __name__ == "__main__":
     unittest.main()

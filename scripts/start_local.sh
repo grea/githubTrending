@@ -29,7 +29,7 @@ REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 cd "${REPO_ROOT}"
 
 BACKEND_HOST="127.0.0.1"
-BACKEND_PORT="${BACKEND_PORT:-8000}"
+export BACKEND_PORT="${BACKEND_PORT:-8000}"
 FRONTEND_PORT="${FRONTEND_PORT:-5173}"
 PREVIEW_PORT="${PREVIEW_PORT:-4173}"
 
@@ -258,7 +258,7 @@ BACKEND_PID=$!
 # trap 清理不受影响。
 if [ "${MODE}" = "prod" ]; then
     log "启动前端预览服务（vite preview）..."
-    (cd "${REPO_ROOT}/frontend" && exec node "${VITE_BIN}" \
+    (cd "${REPO_ROOT}/frontend" && exec node "${VITE_BIN}" preview \
         --host "${BACKEND_HOST}" --port "${PREVIEW_PORT}" --strictPort) &
 else
     log "启动前端开发服务（vite dev）..."
