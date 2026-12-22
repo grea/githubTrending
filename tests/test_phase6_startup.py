@@ -189,13 +189,18 @@ class TestPhase6StartupScript(unittest.TestCase):
 
     def test_prod_preview_subcommand_and_backend_port_proxy(self) -> None:
         script_text = START_SCRIPT.read_text(encoding="utf-8")
-        self.assertIn('export BACKEND_PORT="${BACKEND_PORT:-8000}"', script_text)
+        self.assertIn('export BACKEND_PORT="${BACKEND_PORT:-18000}"', script_text)
+        self.assertIn('FRONTEND_PORT="${FRONTEND_PORT:-15173}"', script_text)
+        self.assertIn('PREVIEW_PORT="${PREVIEW_PORT:-14173}"', script_text)
         self.assertIn('exec node "${VITE_BIN}" preview', script_text)
 
         vite_config = (PROJECT_ROOT / "frontend" / "vite.config.ts").read_text(
             encoding="utf-8"
         )
         self.assertIn("process.env.BACKEND_PORT", vite_config)
+        self.assertIn("18000", vite_config)
+        self.assertIn("15173", vite_config)
+        self.assertIn("14173", vite_config)
         self.assertIn("preview:", vite_config)
 
 

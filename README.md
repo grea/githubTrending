@@ -20,7 +20,7 @@
                                                                  ▼
                         ┌────────────────────────────────────────────────────┐
                         │  本地 Web 应用                                       │
-                        │  FastAPI (:8000) ◀── /api 代理 ── Vite (:5173)      │
+                        │  FastAPI (:18000) ◀── /api 代理 ── Vite (:15173)    │
                         │       │                                            │
                         │       ├── 只读连接 data/trending.db (?mode=ro)      │
                         │       ├── 读写连接 local/user_notes.db              │
@@ -49,8 +49,8 @@ scripts/start_local.sh
 
 | 地址 | 说明 |
 | :--- | :--- |
-| http://127.0.0.1:5173 | 前端页面（每日榜单 + 项目详情） |
-| http://127.0.0.1:8000/docs | FastAPI 交互式 API 文档 |
+| http://127.0.0.1:15173 | 前端页面（每日榜单 + 项目详情） |
+| http://127.0.0.1:18000/docs | FastAPI 交互式 API 文档 |
 
 首次运行时脚本会自动：从 `.env.example` 生成 `.env`、创建 `.venv` 并安装 Python 依赖、安装前端依赖。
 
@@ -58,7 +58,7 @@ scripts/start_local.sh
 
 ```bash
 scripts/start_local.sh --no-sync   # 跳过 git pull（离线或直接用本地数据）
-scripts/start_local.sh --prod      # 构建生产版本并以 vite preview (:4173) 运行
+scripts/start_local.sh --prod      # 构建生产版本并以 vite preview (:14173) 运行
 scripts/start_local.sh --check     # 仅环境自检，不启动服务
 BACKEND_PORT=9000 FRONTEND_PORT=6173 scripts/start_local.sh  # 自定义端口
 ```

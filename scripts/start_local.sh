@@ -18,9 +18,9 @@
 #   -h, --help  显示帮助信息
 #
 # 环境变量（均可选）：
-#   BACKEND_PORT   后端端口（默认 8000）
-#   FRONTEND_PORT  前端开发服务器端口（默认 5173）
-#   PREVIEW_PORT   前端预览端口，--prod 模式生效（默认 4173）
+#   BACKEND_PORT   后端端口（默认 18000）
+#   FRONTEND_PORT  前端开发服务器端口（默认 15173）
+#   PREVIEW_PORT   前端预览端口，--prod 模式生效（默认 14173）
 
 set -euo pipefail
 
@@ -29,9 +29,9 @@ REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 cd "${REPO_ROOT}"
 
 BACKEND_HOST="127.0.0.1"
-export BACKEND_PORT="${BACKEND_PORT:-8000}"
-FRONTEND_PORT="${FRONTEND_PORT:-5173}"
-PREVIEW_PORT="${PREVIEW_PORT:-4173}"
+export BACKEND_PORT="${BACKEND_PORT:-18000}"
+FRONTEND_PORT="${FRONTEND_PORT:-15173}"
+PREVIEW_PORT="${PREVIEW_PORT:-14173}"
 
 SYNC=1
 MODE="dev"
@@ -63,9 +63,9 @@ start_local.sh — GitHub Trending 每日追踪系统一键启动脚本
   -h, --help  显示本帮助
 
 环境变量（均可选）：
-  BACKEND_PORT   后端端口（默认 8000）
-  FRONTEND_PORT  前端开发服务器端口（默认 5173）
-  PREVIEW_PORT   前端预览端口，--prod 模式生效（默认 4173）
+  BACKEND_PORT   后端端口（默认 18000）
+  FRONTEND_PORT  前端开发服务器端口（默认 15173）
+  PREVIEW_PORT   前端预览端口，--prod 模式生效（默认 14173）
 USAGE
 }
 

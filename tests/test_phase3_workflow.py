@@ -20,8 +20,9 @@ class TestPhase3Workflow(unittest.TestCase):
         self.assertTrue(WORKFLOW_PATH.is_file())
         self.assertIsInstance(self.data, dict)
 
-        triggers = self.data["on"]
-        self.assertEqual(triggers["schedule"], [{"cron": "0 1 * * *"}])
+        triggers = self.data.get("on") or self.data.get(True)
+        self.assertIsInstance(triggers, dict)
+        self.assertEqual(triggers["schedule"], [{"cron": "17 1 * * *"}])
         self.assertIn("workflow_dispatch", triggers)
         dispatch_inputs = triggers["workflow_dispatch"]["inputs"]
         self.assertIn("since", dispatch_inputs)

@@ -1,9 +1,9 @@
 name: Daily GitHub Trending Fetch
 
-"on":
+on:
   schedule:
-    # UTC 01:00 daily (Asia/Shanghai 09:00)
-    - cron: "0 1 * * *"
+    # UTC 01:17 daily (Asia/Shanghai 09:17), off-peak minute to avoid :00 drops
+    - cron: "17 1 * * *"
   workflow_dispatch:
     inputs:
       since:
