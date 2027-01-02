@@ -190,6 +190,7 @@ class BatchClassifyManager:
         self._started_at: str | None = None
         self._finished_at: str | None = None
         self._message: str | None = None
+        self._pending_jobs: list[dict[str, Any]] = []
 
     def get_status(self, already_running: bool = False) -> dict[str, Any]:
         return {
@@ -221,9 +222,23 @@ class BatchClassifyManager:
         repo_names: Sequence[str] | None = None,
         trending_db_path: Path | str | None = None,
         notes_db_path: Path | str | None = None,
+        queue_if_running: bool = False,
     ) -> dict[str, Any]:
         async with self._lock:
             if self._state == "running" and self._task is not None and not self._task.done():
+                if queue_if_running:
+                    self._pending_jobs.append(
+                        {
+                            "embedding_client": embedding_client,
+                            "summarizer": summarizer,
+                            "scope": scope,
+                            "force": force,
+                            "llm_fallback": llm_fallback,
+                            "repo_names": list(repo_names) if repo_names is not None else None,
+                            "trending_db_path": trending_db_path,
+                            "notes_db_path": notes_db_path,
+                        }
+                    )
                 return self.get_status(already_running=True)
 
             repos = backend_db.list_all_known_repos(
@@ -232,8 +247,8 @@ class BatchClassifyManager:
                 notes_db_path=notes_db_path,
             )
             if repo_names is not None:
-                wanted = set(repo_names)
-                repos = [r for r in repos if r["repo_full_name"] in wanted]
+                wanted = {r.lower() for r in repo_names}
+                repos = [r for r in repos if r["repo_full_name"].lower() in wanted]
 
             now = _now_iso()
             self._scope = scope
@@ -343,6 +358,7 @@ class BatchClassifyManager:
                     )
 
         # 3. Classify each repo (bge-m3 -> optional LLM review -> rule fallback).
+        skipped_up_to_date = 0
         for repo in repos:
             name = repo["repo_full_name"]
             self._current_repo = name
@@ -357,9 +373,11 @@ class BatchClassifyManager:
                     and meta.get("category")
                     and meta.get("category_source") in ("embedding", "llm")
                     and name in existing_embeddings
+                    and existing_embeddings[name]["model_name"] == embed_model
                     and existing_embeddings[name]["text_hash"]
                     == build_repo_embedding_text(repo, repo.get("ai_summary"))[1]
                 ):
+                    skipped_up_to_date += 1
                     continue
 
                 vec = repo_vectors.get(name)
@@ -440,18 +458,74 @@ class BatchClassifyManager:
 
         self._current_repo = None
         self._finished_at = _now_iso()
-        if self._failed > 0 and (
-            self._classified_embedding + self._classified_llm + self._classified_rule
-        ) == 0:
+        non_failed = (
+            self._classified_embedding
+            + self._classified_llm
+            + self._classified_rule
+            + self._skipped_manual
+            + skipped_up_to_date
+        )
+        if self._failed > 0 and non_failed == 0:
             self._state = "error"
             self._message = f"自动分类失败：共 {self._failed} 个项目出错"
         else:
             self._state = "completed"
-            self._message = (
-                f"分类完成：语义 {self._classified_embedding} 个、"
-                f"LLM 复核 {self._classified_llm} 个、"
-                f"规则兜底 {self._classified_rule} 个、"
-                f"保留手动 {self._skipped_manual} 个"
+            parts = [
+                f"语义 {self._classified_embedding} 个",
+                f"LLM 复核 {self._classified_llm} 个",
+                f"规则兜底 {self._classified_rule} 个",
+                f"保留手动 {self._skipped_manual} 个",
+            ]
+            if skipped_up_to_date > 0:
+                parts.append(f"已最新 {skipped_up_to_date} 个")
+            self._message = "分类完成：" + "、".join(parts)
+
+        # Drain any queued background triggers coalesced while this batch was running.
+        next_job: dict[str, Any] | None = None
+        async with self._lock:
+            if self._pending_jobs:
+                queued = self._pending_jobs
+                self._pending_jobs = []
+                last = queued[-1]
+                has_full = any(job["repo_names"] is None for job in queued)
+                if has_full:
+                    merged_scope = (
+                        "all"
+                        if any(job["scope"] == "all" for job in queued)
+                        or len({job["scope"] for job in queued}) > 1
+                        else last["scope"]
+                    )
+                    merged_names = None
+                else:
+                    merged_scope = (
+                        "all"
+                        if len({job["scope"] for job in queued}) > 1
+                        else last["scope"]
+                    )
+                    seen_names: list[str] = []
+                    seen_low: set[str] = set()
+                    for job in queued:
+                        for n in job["repo_names"] or []:
+                            if n.lower() not in seen_low:
+                                seen_low.add(n.lower())
+                                seen_names.append(n)
+                    merged_names = seen_names
+                next_job = {
+                    **last,
+                    "scope": merged_scope,
+                    "repo_names": merged_names,
+                    "force": any(job["force"] for job in queued),
+                }
+        if next_job is not None:
+            await self.start_batch(
+                embedding_client=next_job["embedding_client"],
+                summarizer=next_job["summarizer"],
+                scope=next_job["scope"],
+                force=next_job["force"],
+                llm_fallback=next_job["llm_fallback"],
+                repo_names=next_job["repo_names"],
+                trending_db_path=next_job["trending_db_path"],
+                notes_db_path=next_job["notes_db_path"],
             )
 
 

@@ -329,3 +329,369 @@ def test_api_categories_similarity_and_semantic_search(tmp_path: Path) -> None:
     sem_body = sem_res.json()
     assert sem_body["total"] == 2
     assert sem_body["items"][0]["repo_full_name"] == "acme/voice-a"
+
+
+def test_missing_llm_config_falls_back_cleanly_and_word_boundary_match(tmp_path: Path) -> None:
+    notes_db = tmp_path / "user_notes.db"
+    backend_db.init_user_notes_db(notes_db)
+    backend_db.upsert_custom_repo(
+        {
+            "repo_full_name": "acme/ambig-no-llm",
+            "name": "ambig-no-llm",
+            "owner": "acme",
+            "url": "https://github.com/acme/ambig-no-llm",
+            "description": "Hybrid audio + agent tool",
+            "language": "Python",
+            "stars": 500,
+            "forks": 10,
+            "open_issues": 1,
+            "topics": [],
+            "default_branch": "main",
+        },
+        notes_db_path=notes_db,
+    )
+
+    async def fake_embed(texts: list[str], _model: str) -> list[list[float]]:
+        out: list[list[float]] = []
+        for idx, t in enumerate(texts):
+            if "acme/ambig-no-llm" in t:
+                v = [0.0] * 10
+                v[0] = 0.71
+                v[1] = 0.70
+                out.append(v)
+            else:
+                out.append(_make_one_hot(idx))
+        return out
+
+    # LLM_BASE_URL intentionally empty -> validate_config() raises AISummarizerConfigError
+    unconfigured_llm = AISummarizer(base_url="", model="")
+    embed_client = EmbeddingClient(model="bge-m3", embed_fn=fake_embed)
+    manager = BatchClassifyManager()
+
+    async def run_batch() -> dict:
+        await manager.start_batch(
+            embedding_client=embed_client,
+            summarizer=unconfigured_llm,
+            scope="custom",
+            force=True,
+            llm_fallback=True,
+            notes_db_path=notes_db,
+        )
+        while manager.get_status()["state"] == "running":
+            await asyncio.sleep(0.02)
+        return manager.get_status()
+
+    status = asyncio.run(run_batch())
+    assert status["state"] == "completed"
+    assert status["failed"] == 0
+    assert status["classified_embedding"] == 1
+    meta = backend_db.get_user_meta("acme/ambig-no-llm", notes_db_path=notes_db)
+    assert meta["category"] == "voice_audio"
+    assert meta["category_source"] == "embedding"
+
+    # Word-boundary fallback must not match "other" inside "another"
+    async def fake_chat(_messages: list[dict[str, str]], _model: str) -> str:
+        return "This is another project focused on dev_tools."
+
+    llm = AISummarizer(base_url="http://localhost:11434/v1", model="fake", completion_fn=fake_chat)
+    picked = asyncio.run(llm.classify_repo({"repo_full_name": "acme/x"}))
+    assert picked == "dev_tools"
+
+
+def test_note_put_preserves_auto_category_allows_clear_and_canonicalizes_case(
+    tmp_path: Path,
+) -> None:
+    trending_db = tmp_path / "trending.db"
+    notes_db = tmp_path / "user_notes.db"
+    backend_db.init_user_notes_db(notes_db)
+    backend_db.upsert_custom_repo(
+        {
+            "repo_full_name": "Acme/VoiceApp",
+            "name": "VoiceApp",
+            "owner": "Acme",
+            "url": "https://github.com/Acme/VoiceApp",
+            "description": "TTS app",
+            "language": "Python",
+            "stars": 100,
+            "forks": 5,
+            "open_issues": 1,
+            "topics": ["tts"],
+            "default_branch": "main",
+        },
+        notes_db_path=notes_db,
+    )
+    backend_db.upsert_repo_category(
+        "Acme/VoiceApp",
+        category="voice_audio",
+        category_source="embedding",
+        category_score=0.88,
+        notes_db_path=notes_db,
+    )
+
+    app = create_app(trending_db_path=trending_db, notes_db_path=notes_db)
+    client = TestClient(app)
+
+    # Updating status with lowercase URL without category field preserves embedding source & canonicalizes name
+    res = client.put(
+        "/api/repos/acme/voiceapp/note",
+        json={"status": "to_try", "custom_tags": ["#keep"], "notes_markdown": "hi"},
+    )
+    assert res.status_code == 200
+    body = res.json()
+    assert body["repo_full_name"] == "Acme/VoiceApp"
+    assert body["category"] == "voice_audio"
+    assert body["category_source"] == "embedding"
+    assert body["category_score"] == 0.88
+
+    # Explicitly passing category: null clears the category
+    clear_res = client.put(
+        "/api/repos/acme/voiceapp/note",
+        json={
+            "status": "to_try",
+            "custom_tags": ["#keep"],
+            "notes_markdown": "hi",
+            "category": None,
+        },
+    )
+    assert clear_res.status_code == 200
+    cleared = clear_res.json()
+    assert cleared["category"] is None
+    assert cleared["category_source"] is None
+    assert cleared["category_score"] is None
+
+
+def test_batch_classify_model_switch_and_queue_coalescing(tmp_path: Path) -> None:
+    notes_db = tmp_path / "user_notes.db"
+    backend_db.init_user_notes_db(notes_db)
+    for name in ("acme/r1", "acme/r2"):
+        backend_db.upsert_custom_repo(
+            {
+                "repo_full_name": name,
+                "name": name.split("/")[1],
+                "owner": "acme",
+                "url": f"https://github.com/{name}",
+                "description": "Voice synthesis tool",
+                "language": "Python",
+                "stars": 100,
+                "forks": 1,
+                "open_issues": 0,
+                "topics": ["tts"],
+                "default_branch": "main",
+            },
+            notes_db_path=notes_db,
+        )
+
+    gate = asyncio.Event()
+
+    async def slow_embed(texts: list[str], model: str) -> list[list[float]]:
+        if not gate.is_set() and any("acme/r1" in t for t in texts):
+            await gate.wait()
+        out: list[list[float]] = []
+        for t in texts:
+            if "语音 / 音频" in t:
+                out.append(_make_one_hot(0))
+            elif "开发工具" in t:
+                out.append(_make_one_hot(1))
+            elif "acme/r1" in t or "acme/r2" in t:
+                out.append(_make_one_hot(0 if model == "model-a" else 1))
+            else:
+                out.append(_make_one_hot(9))
+        return out
+
+    manager = BatchClassifyManager()
+
+    async def run_queued() -> None:
+        client_a = EmbeddingClient(model="model-a", embed_fn=slow_embed)
+        # Start classifying r1, queue r2 while r1 is running
+        st1 = await manager.start_batch(
+            embedding_client=client_a,
+            scope="custom",
+            repo_names=["acme/r1"],
+            llm_fallback=False,
+            notes_db_path=notes_db,
+        )
+        assert st1["state"] == "running"
+        st2 = await manager.start_batch(
+            embedding_client=client_a,
+            scope="custom",
+            repo_names=["acme/r2"],
+            llm_fallback=False,
+            notes_db_path=notes_db,
+            queue_if_running=True,
+        )
+        assert st2["already_running"] is True
+        gate.set()
+        for _ in range(100):
+            if (
+                manager.get_status()["state"] != "running"
+                and backend_db.get_user_meta("acme/r2", notes_db_path=notes_db)["category"]
+                is not None
+            ):
+                break
+            await asyncio.sleep(0.02)
+
+        assert backend_db.get_user_meta("acme/r1", notes_db_path=notes_db)["category"] == "voice_audio"
+        assert backend_db.get_user_meta("acme/r2", notes_db_path=notes_db)["category"] == "voice_audio"
+
+        # Switching model (without force=True) must re-classify instead of skipping
+        client_b = EmbeddingClient(model="model-b", embed_fn=slow_embed)
+        await manager.start_batch(
+            embedding_client=client_b,
+            scope="custom",
+            force=False,
+            llm_fallback=False,
+            notes_db_path=notes_db,
+        )
+        while manager.get_status()["state"] == "running":
+            await asyncio.sleep(0.02)
+        assert backend_db.get_user_meta("acme/r1", notes_db_path=notes_db)["category"] == "dev_tools"
+        assert backend_db.get_user_meta("acme/r2", notes_db_path=notes_db)["category"] == "dev_tools"
+
+    asyncio.run(run_queued())
+
+
+def test_api_all_repos_merges_trending_and_custom_by_category(tmp_path: Path) -> None:
+    from scraper import db as scraper_db
+
+    trending_db = tmp_path / "trending.db"
+    notes_db = tmp_path / "user_notes.db"
+    backend_db.init_user_notes_db(notes_db)
+
+    scraper_db.save_scraped_items(
+        [
+            {
+                "repo_full_name": "acme/day1-voice",
+                "description": "Day 1 TTS repo",
+                "language": "Python",
+                "rank": 1,
+                "stars_total": 3000,
+                "stars_today": 100,
+                "default_branch": "main",
+            }
+        ],
+        snapshot_date="2026-12-20",
+        db_path=trending_db,
+    )
+    scraper_db.save_scraped_items(
+        [
+            {
+                "repo_full_name": "acme/day2-agent",
+                "description": "Day 2 AI agent repo",
+                "language": "TypeScript",
+                "rank": 1,
+                "stars_total": 8000,
+                "stars_today": 250,
+                "default_branch": "main",
+            },
+            {
+                "repo_full_name": "acme/both-repo",
+                "description": "In trending and custom",
+                "language": "Rust",
+                "rank": 2,
+                "stars_total": 5000,
+                "stars_today": 90,
+                "default_branch": "main",
+            },
+        ],
+        snapshot_date="2026-12-21",
+        db_path=trending_db,
+    )
+
+    backend_db.upsert_custom_repo(
+        {
+            "repo_full_name": "acme/custom-voice",
+            "name": "custom-voice",
+            "owner": "acme",
+            "url": "https://github.com/acme/custom-voice",
+            "description": "Custom voice clone",
+            "language": "Python",
+            "stars": 12000,
+            "forks": 300,
+            "open_issues": 12,
+            "topics": ["tts"],
+            "default_branch": "main",
+        },
+        notes_db_path=notes_db,
+    )
+    backend_db.upsert_custom_repo(
+        {
+            "repo_full_name": "acme/both-repo",
+            "name": "both-repo",
+            "owner": "acme",
+            "url": "https://github.com/acme/both-repo",
+            "description": "Updated custom description",
+            "language": "Rust",
+            "stars": 6500,
+            "forks": 150,
+            "open_issues": 3,
+            "topics": ["cli"],
+            "default_branch": "main",
+        },
+        notes_db_path=notes_db,
+    )
+
+    backend_db.upsert_repo_category(
+        "acme/day1-voice", "voice_audio", "embedding", 0.9, notes_db_path=notes_db
+    )
+    backend_db.upsert_repo_category(
+        "acme/custom-voice", "voice_audio", "manual", None, notes_db_path=notes_db
+    )
+    backend_db.upsert_repo_category(
+        "acme/day2-agent", "ai_agent", "embedding", 0.85, notes_db_path=notes_db
+    )
+    backend_db.upsert_repo_category(
+        "acme/both-repo", "dev_tools", "rule", None, notes_db_path=notes_db
+    )
+
+    app = create_app(trending_db_path=trending_db, notes_db_path=notes_db)
+    client = TestClient(app)
+
+    # All repos across all days + custom, deduplicated and sorted by stars DESC
+    all_res = client.get("/api/repos")
+    assert all_res.status_code == 200
+    all_body = all_res.json()
+    assert all_body["total"] == 4
+    assert all_body["category_counts"] == {
+        "voice_audio": 2,
+        "ai_agent": 1,
+        "dev_tools": 1,
+    }
+    assert [it["repo_full_name"] for it in all_body["items"]] == [
+        "acme/custom-voice",
+        "acme/day2-agent",
+        "acme/both-repo",
+        "acme/day1-voice",
+    ]
+    both_item = next(
+        it for it in all_body["items"] if it["repo_full_name"] == "acme/both-repo"
+    )
+    assert both_item["is_trending"] is True
+    assert both_item["is_custom"] is True
+    assert both_item["stars"] == 6500
+
+    # Category filter returns both historical day1 trending and custom repo in voice_audio
+    voice_res = client.get("/api/repos?category=voice_audio")
+    assert voice_res.status_code == 200
+    voice_body = voice_res.json()
+    assert voice_body["total"] == 2
+    assert [it["repo_full_name"] for it in voice_body["items"]] == [
+        "acme/custom-voice",
+        "acme/day1-voice",
+    ]
+    # Faceted category_counts still reflects all categories under current filters
+    assert voice_body["category_counts"]["ai_agent"] == 1
+
+    # Source filter
+    custom_only = client.get("/api/repos?source=custom")
+    assert custom_only.status_code == 200
+    assert custom_only.json()["total"] == 2
+    assert all(it["is_custom"] for it in custom_only.json()["items"])
+
+    trending_only = client.get("/api/repos?source=trending")
+    assert trending_only.status_code == 200
+    assert trending_only.json()["total"] == 3
+    assert all(it["is_trending"] for it in trending_only.json()["items"])
+
+    # Invalid source returns 422
+    bad_source = client.get("/api/repos?source=invalid")
+    assert bad_source.status_code == 422

@@ -31,6 +31,8 @@ class TestParseGitHubRepoInput(unittest.TestCase):
             ("http://www.github.com/pallets/flask", ("pallets", "flask")),
             ("github.com/vercel/next.js", ("vercel", "next.js")),
             ("git@github.com:torvalds/linux.git", ("torvalds", "linux")),
+            ("org/.github", ("org", ".github")),
+            ("org/_config", ("org", "_config")),
         ]
         for raw, expected in cases:
             with self.subTest(raw=raw):

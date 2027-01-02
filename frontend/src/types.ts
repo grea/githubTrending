@@ -225,6 +225,59 @@ export interface CustomReposQueryParams {
   q?: string;
 }
 
+export type RepoSource = "all" | "trending" | "custom";
+
+export interface CatalogRepoItem {
+  repo_full_name: string;
+  name: string;
+  owner: string;
+  url: string;
+  homepage: string | null;
+  description: string | null;
+  language: string | null;
+  stars: number;
+  forks: number;
+  open_issues: number;
+  license: string | null;
+  topics: string[];
+  default_branch: string;
+  first_seen_date: string | null;
+  last_seen_date: string | null;
+  last_pushed_at?: string | null;
+  added_at: string | null;
+  updated_at: string | null;
+  is_trending: boolean;
+  is_custom: boolean;
+  status: UserStatus;
+  custom_tags: string[];
+  has_notes: boolean;
+  ai_summary_zh: string | null;
+  ai_summary_short: string | null;
+  has_ai_summary: boolean;
+  category?: string | null;
+  category_source?: CategorySource | null;
+  category_score?: number | null;
+  relevance_score?: number | null;
+}
+
+export interface AllReposListResponse {
+  total: number;
+  db_ready: boolean;
+  languages: string[];
+  category_counts: Record<string, number>;
+  items: CatalogRepoItem[];
+}
+
+export interface AllReposQueryParams {
+  category?: string;
+  source?: RepoSource;
+  language?: string;
+  status?: string;
+  star_range?: string;
+  sort?: string;
+  q?: string;
+}
+
 export interface UpdateUserNoteRequest {
   status: UserStatus;
   custom_tags: string[];

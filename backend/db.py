@@ -30,6 +30,10 @@ DEFAULT_USER_NOTES_DB_PATH = PROJECT_ROOT / "local" / "user_notes.db"
 DEFAULT_TIMEZONE = "Asia/Shanghai"
 
 VALID_STATUSES = ("unread", "read", "to_try", "archived")
+_SQLITE_IN_CHUNK_SIZE = 500
+UNSET: Any = object()
+# Cache initialized user_notes.db paths keyed by resolved path -> (st_dev, st_ino)
+_INITIALIZED_NOTES_DBS: dict[Path, tuple[int, int]] = {}
 
 USER_NOTES_SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS user_repo_meta (
@@ -161,17 +165,43 @@ def _migrate_user_notes_schema(conn: sqlite3.Connection) -> None:
         conn.execute("ALTER TABLE user_repo_meta ADD COLUMN category_score REAL")
 
 
+def _chunked(items: Sequence[str], size: int = _SQLITE_IN_CHUNK_SIZE) -> Iterator[Sequence[str]]:
+    for idx in range(0, len(items), size):
+        yield items[idx : idx + size]
+
+
+def _is_newer_iso(
+    candidate: str | None, baseline: str | None, or_equal: bool = False
+) -> bool:
+    """Safely compare two ISO 8601 timestamps even across different timezone offsets."""
+    if not candidate:
+        return False
+    if not baseline:
+        return True
+    try:
+        dt_a = datetime.fromisoformat(candidate.replace("Z", "+00:00"))
+        dt_b = datetime.fromisoformat(baseline.replace("Z", "+00:00"))
+        if (dt_a.tzinfo is None) == (dt_b.tzinfo is None):
+            return dt_a >= dt_b if or_equal else dt_a > dt_b
+    except ValueError:
+        pass
+    return candidate >= baseline if or_equal else candidate > baseline
+
+
 def init_user_notes_db(db_path: Path | str | None = None) -> Path:
     """Create local/user_notes.db schema if it does not exist."""
     path = resolve_user_notes_db_path(db_path)
     path.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(str(path), timeout=10.0)
     try:
+        conn.execute("PRAGMA journal_mode=WAL;")
         with conn:
             conn.executescript(USER_NOTES_SCHEMA_SQL)
             _migrate_user_notes_schema(conn)
     finally:
         conn.close()
+    stat = path.stat()
+    _INITIALIZED_NOTES_DBS[path.resolve()] = (stat.st_dev, stat.st_ino)
     return path
 
 
@@ -179,16 +209,20 @@ def init_user_notes_db(db_path: Path | str | None = None) -> Path:
 def get_user_notes_conn(
     db_path: Path | str | None = None,
 ) -> Iterator[sqlite3.Connection]:
-    """Yield a read-write connection to local/user_notes.db with auto-init."""
+    """Yield a read-write connection to local/user_notes.db with one-time auto-init."""
     path = resolve_user_notes_db_path(db_path)
-    if not path.is_file() or path.stat().st_size == 0:
+    resolved = path.resolve()
+    needs_init = not path.is_file() or path.stat().st_size == 0
+    if not needs_init:
+        stat = path.stat()
+        if _INITIALIZED_NOTES_DBS.get(resolved) != (stat.st_dev, stat.st_ino):
+            needs_init = True
+    if needs_init:
         init_user_notes_db(path)
 
     conn = sqlite3.connect(str(path), timeout=10.0)
     conn.row_factory = sqlite3.Row
     try:
-        conn.executescript(USER_NOTES_SCHEMA_SQL)
-        _migrate_user_notes_schema(conn)
         yield conn
         conn.commit()
     except Exception:
@@ -297,6 +331,46 @@ def list_languages(trending_db_path: Path | str | None = None) -> list[str]:
         return [row["language"] for row in rows]
 
 
+def resolve_canonical_repo_name(
+    repo_full_name: str,
+    trending_db_path: Path | str | None = None,
+    notes_db_path: Path | str | None = None,
+) -> str:
+    """Resolve case-insensitive repo_full_name to the canonical casing stored in DB."""
+    custom = get_custom_repo(repo_full_name, notes_db_path=notes_db_path)
+    if custom is not None:
+        return custom["repo_full_name"]
+
+    with get_trending_conn(trending_db_path) as conn:
+        if conn is not None:
+            row = conn.execute(
+                """
+                SELECT repo_full_name FROM repos
+                WHERE repo_full_name = ? OR LOWER(repo_full_name) = LOWER(?)
+                LIMIT 1
+                """,
+                (repo_full_name, repo_full_name),
+            ).fetchone()
+            if row is not None:
+                return str(row["repo_full_name"])
+
+    path = resolve_user_notes_db_path(notes_db_path)
+    if path.is_file() and path.stat().st_size > 0:
+        with get_user_notes_conn(path) as conn:
+            row = conn.execute(
+                """
+                SELECT repo_full_name FROM user_repo_meta
+                WHERE repo_full_name = ? OR LOWER(repo_full_name) = LOWER(?)
+                LIMIT 1
+                """,
+                (repo_full_name, repo_full_name),
+            ).fetchone()
+            if row is not None:
+                return str(row["repo_full_name"])
+
+    return repo_full_name
+
+
 def get_user_meta(
     repo_full_name: str,
     notes_db_path: Path | str | None = None,
@@ -317,13 +391,17 @@ def get_user_meta_map(
     if not path.is_file() or path.stat().st_size == 0:
         return {}
 
-    placeholders = ",".join("?" for _ in repo_names)
+    result: dict[str, dict[str, Any]] = {}
     with get_user_notes_conn(path) as conn:
-        rows = conn.execute(
-            f"SELECT * FROM user_repo_meta WHERE repo_full_name IN ({placeholders})",
-            tuple(repo_names),
-        ).fetchall()
-        return {row["repo_full_name"]: _row_to_user_meta(row) for row in rows}
+        for chunk in _chunked(list(repo_names)):
+            placeholders = ",".join("?" for _ in chunk)
+            rows = conn.execute(
+                f"SELECT * FROM user_repo_meta WHERE repo_full_name IN ({placeholders})",
+                tuple(chunk),
+            ).fetchall()
+            for row in rows:
+                result[row["repo_full_name"]] = _row_to_user_meta(row)
+    return result
 
 
 def upsert_user_meta(
@@ -331,12 +409,16 @@ def upsert_user_meta(
     status: str = "unread",
     custom_tags: Sequence[str] | None = None,
     notes_markdown: str = "",
-    category: str | None = None,
+    category: Any = UNSET,
     category_source: str | None = None,
     category_score: float | None = None,
     notes_db_path: Path | str | None = None,
 ) -> dict[str, Any]:
-    """Create or update local user status, tags, markdown notes, and optional category."""
+    """Create or update local user status, tags, markdown notes, and optional category.
+
+    Passing `category=UNSET` (default) preserves existing category fields.
+    Passing `category=None` explicitly clears the category and its source/score.
+    """
     if status not in VALID_STATUSES:
         raise ValueError(
             f"Invalid status {status!r}; must be one of {', '.join(VALID_STATUSES)}"
@@ -360,25 +442,22 @@ def upsert_user_meta(
             (repo_full_name,),
         ).fetchone()
 
-        final_cat = category if category is not None else (existing["category"] if existing else None)
-        final_src = (
-            category_source
-            if category_source is not None
-            else (
-                "manual"
-                if category is not None
-                else (existing["category_source"] if existing else None)
+        if category is UNSET:
+            final_cat = existing["category"] if existing else None
+            final_src = existing["category_source"] if existing else None
+            final_score = existing["category_score"] if existing else None
+        elif category is None:
+            final_cat = None
+            final_src = None
+            final_score = None
+        else:
+            final_cat = str(category)
+            final_src = category_source if category_source is not None else "manual"
+            final_score = (
+                category_score
+                if category_score is not None
+                else (None if final_src == "manual" else (existing["category_score"] if existing else None))
             )
-        )
-        final_score = (
-            category_score
-            if category_score is not None
-            else (
-                None
-                if category is not None and (category_source or "manual") == "manual"
-                else (existing["category_score"] if existing else None)
-            )
-        )
 
         conn.execute(
             """
@@ -489,13 +568,17 @@ def get_ai_summaries_map(
     if not path.is_file() or path.stat().st_size == 0:
         return {}
 
-    placeholders = ",".join("?" for _ in repo_names)
+    result: dict[str, dict[str, Any]] = {}
     with get_user_notes_conn(path) as conn:
-        rows = conn.execute(
-            f"SELECT * FROM repo_ai_summaries WHERE repo_full_name IN ({placeholders})",
-            tuple(repo_names),
-        ).fetchall()
-        return {row["repo_full_name"]: _row_to_ai_summary(row) for row in rows}
+        for chunk in _chunked(list(repo_names)):
+            placeholders = ",".join("?" for _ in chunk)
+            rows = conn.execute(
+                f"SELECT * FROM repo_ai_summaries WHERE repo_full_name IN ({placeholders})",
+                tuple(chunk),
+            ).fetchall()
+            for row in rows:
+                result[row["repo_full_name"]] = _row_to_ai_summary(row)
+    return result
 
 
 def upsert_ai_summary(
@@ -558,17 +641,21 @@ def get_repo_embeddings_map(
     if not path.is_file() or path.stat().st_size == 0:
         return {}
 
+    rows: list[sqlite3.Row] = []
     with get_user_notes_conn(path) as conn:
         if repo_names is None:
             rows = conn.execute("SELECT * FROM repo_embeddings").fetchall()
         elif not repo_names:
             return {}
         else:
-            placeholders = ",".join("?" for _ in repo_names)
-            rows = conn.execute(
-                f"SELECT * FROM repo_embeddings WHERE repo_full_name IN ({placeholders})",
-                tuple(repo_names),
-            ).fetchall()
+            for chunk in _chunked(list(repo_names)):
+                placeholders = ",".join("?" for _ in chunk)
+                rows.extend(
+                    conn.execute(
+                        f"SELECT * FROM repo_embeddings WHERE repo_full_name IN ({placeholders})",
+                        tuple(chunk),
+                    ).fetchall()
+                )
 
     result: dict[str, dict[str, Any]] = {}
     for row in rows:
@@ -690,37 +777,44 @@ def compute_interest_scores_map(
     if not interest_names:
         return {}
 
-    all_embeddings = get_repo_embeddings_map(notes_db_path=notes_db_path)
-    if not all_embeddings:
+    needed_names = list(interest_names | set(candidate_names))
+    embeddings = get_repo_embeddings_map(needed_names, notes_db_path=notes_db_path)
+    if not embeddings:
         return {}
 
     interest_vecs = [
-        all_embeddings[name]["vector"]
+        embeddings[name]["vector"]
         for name in interest_names
-        if name in all_embeddings and all_embeddings[name]["vector"]
+        if name in embeddings and embeddings[name]["vector"]
     ]
     if not interest_vecs:
         return {}
 
-    centroid = mean_vector(interest_vecs)
+    dim = len(interest_vecs[0])
+    valid_interest = [v for v in interest_vecs if len(v) == dim]
+    if not valid_interest:
+        return {}
+
+    total_sum = [0.0] * dim
+    for v in valid_interest:
+        for i, val in enumerate(v):
+            total_sum[i] += val
+    centroid = mean_vector(valid_interest)
     if not centroid:
         return {}
 
+    n_interest = len(valid_interest)
     scores: dict[str, float] = {}
     for name in candidate_names:
-        rec = all_embeddings.get(name)
-        if rec and rec["vector"] and len(rec["vector"]) == len(centroid):
-            # If the repo itself is already in interest_names, use leave-one-out centroid
-            if name in interest_names and len(interest_vecs) > 1:
-                others = [
-                    all_embeddings[n]["vector"]
-                    for n in interest_names
-                    if n != name and n in all_embeddings and all_embeddings[n]["vector"]
-                ]
-                ref = mean_vector(others)
-                scores[name] = round(cosine_similarity(rec["vector"], ref), 4) if ref else 0.0
+        rec = embeddings.get(name)
+        if rec and rec["vector"] and len(rec["vector"]) == dim:
+            vec = rec["vector"]
+            if name in interest_names and n_interest > 1:
+                # O(D) leave-one-out sum (cosine_similarity normalizes internally)
+                loo_sum = [total_sum[i] - vec[i] for i in range(dim)]
+                scores[name] = round(cosine_similarity(vec, loo_sum), 4)
             else:
-                scores[name] = round(cosine_similarity(rec["vector"], centroid), 4)
+                scores[name] = round(cosine_similarity(vec, centroid), 4)
     return scores
 
 
@@ -731,7 +825,7 @@ def list_all_known_repos(
     notes_db_path: Path | str | None = None,
 ) -> list[dict[str, Any]]:
     """Return deduplicated repository dicts across trending.db and/or custom_repos."""
-    by_name: dict[str, dict[str, Any]] = {}
+    by_lower: dict[str, dict[str, Any]] = {}
 
     if scope in ("all", "trending"):
         with get_trending_conn(trending_db_path) as conn:
@@ -752,7 +846,7 @@ def list_all_known_repos(
                     d = dict(row)
                     d["topics"] = _parse_json_list(d.get("topics"))
                     d["default_branch"] = d.get("default_branch") or "main"
-                    by_name[d["repo_full_name"]] = d
+                    by_lower[d["repo_full_name"].lower()] = d
 
     if scope in ("all", "custom"):
         path = resolve_user_notes_db_path(notes_db_path)
@@ -761,7 +855,9 @@ def list_all_known_repos(
                 rows = conn.execute("SELECT * FROM custom_repos").fetchall()
             for row in rows:
                 d = _row_to_custom_repo(row)
-                by_name[d["repo_full_name"]] = d
+                by_lower[d["repo_full_name"].lower()] = d
+
+    by_name = {repo["repo_full_name"]: repo for repo in by_lower.values()}
 
     names = list(by_name.keys())
     meta_map = get_user_meta_map(names, notes_db_path=notes_db_path)
@@ -993,10 +1089,6 @@ def _row_to_custom_repo(row: sqlite3.Row) -> dict[str, Any]:
     }
 
 
-def _ensure_user_notes_schema(conn: sqlite3.Connection) -> None:
-    conn.executescript(USER_NOTES_SCHEMA_SQL)
-
-
 def get_custom_repo(
     repo_full_name: str,
     notes_db_path: Path | str | None = None,
@@ -1043,7 +1135,6 @@ def upsert_custom_repo(
     now = _now_iso()
 
     with get_user_notes_conn(notes_db_path) as conn:
-        _ensure_user_notes_schema(conn)
         existing = conn.execute(
             """
             SELECT repo_full_name, added_at FROM custom_repos
@@ -1056,10 +1147,21 @@ def upsert_custom_repo(
         created = existing is None
         added_at = existing["added_at"] if existing is not None else now
         if existing is not None and existing["repo_full_name"] != repo_full_name:
+            old_name = existing["repo_full_name"]
             conn.execute(
                 "DELETE FROM custom_repos WHERE repo_full_name = ?",
-                (existing["repo_full_name"],),
+                (old_name,),
             )
+            for tbl in ("user_repo_meta", "repo_ai_summaries", "repo_embeddings"):
+                has_new = conn.execute(
+                    f"SELECT 1 FROM {tbl} WHERE repo_full_name = ?",
+                    (repo_full_name,),
+                ).fetchone()
+                if has_new is None:
+                    conn.execute(
+                        f"UPDATE {tbl} SET repo_full_name = ? WHERE repo_full_name = ?",
+                        (repo_full_name, old_name),
+                    )
 
         conn.execute(
             """
@@ -1342,6 +1444,211 @@ def get_merged_custom_repos_list(
     return {"languages": languages, "items": items, "category_counts": category_counts}
 
 
+def get_merged_all_repos_list(
+    category: str | None = None,
+    source: str = "all",
+    language: str | None = None,
+    status: str | None = None,
+    star_range: str | None = None,
+    sort_by: str = "stars",
+    q: str | None = None,
+    trending_db_path: Path | str | None = None,
+    notes_db_path: Path | str | None = None,
+) -> dict[str, Any]:
+    """Return deduplicated repos across all historical trending snapshots and custom_repos."""
+    by_lower: dict[str, dict[str, Any]] = {}
+    db_ready = trending_db_exists(trending_db_path)
+
+    if source in ("all", "trending"):
+        with get_trending_conn(trending_db_path) as conn:
+            if conn is not None:
+                rows = conn.execute("SELECT * FROM repos").fetchall()
+                for row in rows:
+                    d = dict(row)
+                    d["topics"] = _parse_json_list(d.get("topics"))
+                    d["default_branch"] = d.get("default_branch") or "main"
+                    d["stars"] = int(d.get("stars") or 0)
+                    d["forks"] = int(d.get("forks") or 0)
+                    d["open_issues"] = int(d.get("open_issues") or 0)
+                    d["added_at"] = None
+                    d["is_trending"] = True
+                    d["is_custom"] = False
+                    by_lower[d["repo_full_name"].lower()] = d
+
+    if source in ("all", "custom"):
+        path = resolve_user_notes_db_path(notes_db_path)
+        if path.is_file() and path.stat().st_size > 0:
+            with get_user_notes_conn(path) as conn:
+                rows = conn.execute("SELECT * FROM custom_repos").fetchall()
+            for row in rows:
+                custom = _row_to_custom_repo(row)
+                key = custom["repo_full_name"].lower()
+                existing = by_lower.get(key)
+                if existing is None:
+                    by_lower[key] = {
+                        **custom,
+                        "first_seen_date": custom["added_at"][:10] if custom.get("added_at") else None,
+                        "last_seen_date": None,
+                        "is_trending": False,
+                        "is_custom": True,
+                    }
+                else:
+                    existing["is_custom"] = True
+                    existing["added_at"] = custom["added_at"]
+                    if _is_newer_iso(
+                        custom["updated_at"], existing.get("updated_at"), or_equal=True
+                    ):
+                        for field in (
+                            "homepage",
+                            "description",
+                            "language",
+                            "stars",
+                            "forks",
+                            "open_issues",
+                            "license",
+                            "topics",
+                            "last_pushed_at",
+                            "default_branch",
+                            "updated_at",
+                        ):
+                            if custom.get(field) is not None:
+                                existing[field] = custom[field]
+
+    all_repos = list(by_lower.values())
+    languages = sorted(
+        {
+            str(r["language"]).strip()
+            for r in all_repos
+            if r.get("language") and str(r["language"]).strip()
+        }
+    )
+
+    repo_names = [r["repo_full_name"] for r in all_repos]
+    meta_map = get_user_meta_map(repo_names, notes_db_path=notes_db_path)
+    summary_map = get_ai_summaries_map(repo_names, notes_db_path=notes_db_path)
+    relevance_map = compute_interest_scores_map(repo_names, notes_db_path=notes_db_path)
+
+    query_lower = q.strip().lower() if q and q.strip() else None
+    norm_category = (
+        category.strip()
+        if category and category.strip() and category.strip().lower() != "all"
+        else None
+    )
+
+    category_counts: dict[str, int] = {}
+    items: list[dict[str, Any]] = []
+
+    for repo in all_repos:
+        canonical = repo["repo_full_name"]
+        if language and repo.get("language") != language:
+            continue
+
+        meta = meta_map.get(canonical, _default_user_meta(canonical))
+        summary = summary_map.get(canonical)
+
+        if status and status != "all" and meta["status"] != status:
+            continue
+        if not match_star_range(int(repo.get("stars") or 0), star_range):
+            continue
+
+        ai_summary_zh = summary["ai_summary_zh"] if summary else None
+        if query_lower:
+            haystack = " ".join(
+                [
+                    canonical,
+                    repo.get("description") or "",
+                    " ".join(repo.get("topics") or []),
+                    " ".join(meta["custom_tags"]),
+                    ai_summary_zh or "",
+                ]
+            ).lower()
+            if query_lower not in haystack:
+                continue
+
+        cat_key = meta.get("category") or "unclassified"
+        category_counts[cat_key] = category_counts.get(cat_key, 0) + 1
+
+        if norm_category:
+            if norm_category == "unclassified":
+                if meta.get("category"):
+                    continue
+            elif meta.get("category") != norm_category:
+                continue
+
+        items.append(
+            {
+                "repo_full_name": canonical,
+                "name": repo["name"],
+                "owner": repo["owner"],
+                "url": repo["url"],
+                "homepage": repo.get("homepage"),
+                "description": repo.get("description"),
+                "language": repo.get("language"),
+                "stars": int(repo.get("stars") or 0),
+                "forks": int(repo.get("forks") or 0),
+                "open_issues": int(repo.get("open_issues") or 0),
+                "license": repo.get("license"),
+                "topics": repo.get("topics") or [],
+                "default_branch": repo.get("default_branch") or "main",
+                "first_seen_date": repo.get("first_seen_date"),
+                "last_seen_date": repo.get("last_seen_date"),
+                "last_pushed_at": repo.get("last_pushed_at"),
+                "added_at": repo.get("added_at"),
+                "updated_at": repo.get("updated_at"),
+                "is_trending": bool(repo.get("is_trending")),
+                "is_custom": bool(repo.get("is_custom")),
+                "status": meta["status"],
+                "custom_tags": meta["custom_tags"],
+                "has_notes": bool(meta["notes_markdown"].strip()),
+                "ai_summary_zh": ai_summary_zh,
+                "ai_summary_short": _first_sentence(ai_summary_zh),
+                "has_ai_summary": summary is not None,
+                "category": meta.get("category"),
+                "category_source": meta.get("category_source"),
+                "category_score": meta.get("category_score"),
+                "relevance_score": relevance_map.get(canonical),
+            }
+        )
+
+    if sort_by == "recent":
+        items.sort(
+            key=lambda x: (
+                max(
+                    x.get("last_seen_date") or "",
+                    (x.get("added_at") or "")[:10],
+                ),
+                int(x["stars"] or 0),
+            ),
+            reverse=True,
+        )
+    elif sort_by == "last_pushed_at":
+        items.sort(
+            key=lambda x: (x.get("last_pushed_at") or "", int(x["stars"] or 0)),
+            reverse=True,
+        )
+    elif sort_by == "relevance":
+        items.sort(
+            key=lambda x: (
+                x["relevance_score"] is not None,
+                float(x["relevance_score"] or -1.0),
+                int(x["stars"] or 0),
+            ),
+            reverse=True,
+        )
+    else:
+        items.sort(
+            key=lambda x: (int(x["stars"] or 0), x["repo_full_name"].lower()),
+            reverse=True,
+        )
+
+    return {
+        "db_ready": db_ready,
+        "languages": languages,
+        "category_counts": category_counts,
+        "items": items,
+    }
+
+
 def get_merged_repo_detail(
     repo_full_name: str,
     language_filter: str = "all",
@@ -1386,8 +1693,8 @@ def get_merged_repo_detail(
         repo_dict = dict(trending_repo_row)
         repo_dict["topics"] = _parse_json_list(repo_dict.get("topics"))
         repo_dict["default_branch"] = repo_dict.get("default_branch") or "main"
-        if custom_repo is not None and (
-            custom_repo["updated_at"] > (repo_dict.get("updated_at") or "")
+        if custom_repo is not None and _is_newer_iso(
+            custom_repo["updated_at"], repo_dict.get("updated_at"), or_equal=True
         ):
             for field in (
                 "homepage",

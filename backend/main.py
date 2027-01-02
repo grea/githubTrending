@@ -6,7 +6,7 @@ import asyncio
 import os
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Awaitable, Callable
+from typing import Any, Awaitable, Callable
 
 from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException, Query
@@ -41,6 +41,7 @@ from backend.github_repo import (
 from backend.schemas import (
     AddCustomRepoRequest,
     AddCustomRepoResponse,
+    AllReposListResponse,
     BatchClassifyRequest,
     BatchClassifyStatusResponse,
     BatchSummarizeRequest,
@@ -152,6 +153,12 @@ def create_app(
     embed_client = embedding_client or EmbeddingClient()
     pull_runner = git_pull_runner or default_git_pull_runner
     repo_fetcher = github_fetcher or GitHubRepoFetcher()
+    background_tasks: set[asyncio.Task[Any]] = set()
+
+    def _spawn_background(coro: Awaitable[Any]) -> None:
+        task = asyncio.create_task(coro)
+        background_tasks.add(task)
+        task.add_done_callback(background_tasks.discard)
 
     async def _trigger_background_classify(
         scope: str = "all",
@@ -166,6 +173,7 @@ def create_app(
                 repo_names=repo_names,
                 trending_db_path=trending_db_path,
                 notes_db_path=notes_db_path,
+                queue_if_running=True,
             )
         except Exception:  # noqa: BLE001 - best-effort auto trigger
             pass
@@ -254,6 +262,57 @@ def create_app(
             items=items,
         )
 
+    @application.get("/api/repos", response_model=AllReposListResponse)
+    async def list_all_repos(
+        category: str | None = Query(default=None),
+        source: str = Query(default="all"),
+        language: str | None = Query(default=None),
+        status: str | None = Query(default=None),
+        star_range: str | None = Query(default=None),
+        sort: str = Query(default="stars"),
+        q: str | None = Query(default=None),
+    ) -> AllReposListResponse:
+        norm_source = (source or "all").strip().lower()
+        if norm_source not in ("all", "trending", "custom"):
+            raise HTTPException(
+                status_code=422,
+                detail=f"无效的 source 参数: {source}，可选值为 all, trending, custom",
+            )
+        norm_language = (
+            None
+            if not language or not language.strip() or language.strip().lower() == "all"
+            else language.strip()
+        )
+        norm_status: str | None = None
+        if status and status.strip():
+            candidate = status.strip().lower()
+            if candidate != "all" and candidate not in backend_db.VALID_STATUSES:
+                raise HTTPException(
+                    status_code=422,
+                    detail=f"无效的 status 参数: {status}，可选值为 all, {', '.join(backend_db.VALID_STATUSES)}",
+                )
+            norm_status = candidate
+
+        merged = backend_db.get_merged_all_repos_list(
+            category=category,
+            source=norm_source,
+            language=norm_language,
+            status=norm_status,
+            star_range=star_range,
+            sort_by=sort,
+            q=q,
+            trending_db_path=trending_db_path,
+            notes_db_path=notes_db_path,
+        )
+        items = merged["items"]
+        return AllReposListResponse(
+            total=len(items),
+            db_ready=merged["db_ready"],
+            languages=merged["languages"],
+            category_counts=merged.get("category_counts", {}),
+            items=items,
+        )
+
     @application.get("/api/repos/{owner}/{repo}", response_model=RepoDetailResponse)
     async def get_repo_detail(owner: str, repo: str) -> RepoDetailResponse:
         repo_full_name = f"{owner}/{repo}"
@@ -270,18 +329,32 @@ def create_app(
     async def update_repo_note(
         owner: str, repo: str, payload: UpdateUserNoteRequest
     ) -> UserRepoMeta:
-        repo_full_name = f"{owner}/{repo}"
-        if payload.category is not None and not is_valid_category(payload.category):
-            raise HTTPException(
-                status_code=422, detail=f"无效的分类 key: {payload.category}"
-            )
+        repo_full_name = backend_db.resolve_canonical_repo_name(
+            f"{owner}/{repo}",
+            trending_db_path=trending_db_path,
+            notes_db_path=notes_db_path,
+        )
+        category_arg: Any = backend_db.UNSET
+        category_source_arg: str | None = None
+        if "category" in payload.model_fields_set:
+            if payload.category is None or not payload.category.strip():
+                category_arg = None
+                category_source_arg = None
+            else:
+                cleaned_cat = payload.category.strip()
+                if not is_valid_category(cleaned_cat):
+                    raise HTTPException(
+                        status_code=422, detail=f"无效的分类 key: {payload.category}"
+                    )
+                category_arg = cleaned_cat
+                category_source_arg = "manual"
         saved = backend_db.upsert_user_meta(
             repo_full_name=repo_full_name,
             status=payload.status,
             custom_tags=payload.custom_tags,
             notes_markdown=payload.notes_markdown,
-            category=payload.category,
-            category_source="manual" if payload.category is not None else None,
+            category=category_arg,
+            category_source=category_source_arg,
             notes_db_path=notes_db_path,
         )
         return UserRepoMeta(**saved)
@@ -294,7 +367,11 @@ def create_app(
             raise HTTPException(
                 status_code=422, detail=f"无效的分类 key: {payload.category}"
             )
-        repo_full_name = f"{owner}/{repo}"
+        repo_full_name = backend_db.resolve_canonical_repo_name(
+            f"{owner}/{repo}",
+            trending_db_path=trending_db_path,
+            notes_db_path=notes_db_path,
+        )
         saved = backend_db.upsert_repo_category(
             repo_full_name=repo_full_name,
             category=payload.category,
@@ -389,7 +466,7 @@ def create_app(
             raise HTTPException(status_code=503, detail=str(exc)) from exc
         except AISummarizerServiceError as exc:
             raise HTTPException(status_code=502, detail=str(exc)) from exc
-        asyncio.create_task(
+        _spawn_background(
             _trigger_background_classify(
                 scope="all", repo_names=[detail["repo"]["repo_full_name"]]
             )
@@ -444,7 +521,7 @@ def create_app(
         updated = "already up to date" not in lower and "already up-to-date" not in lower
         message = "已同步最新数据" if updated else "当前已是最新版本，无需更新"
         if updated:
-            asyncio.create_task(_trigger_background_classify(scope="all"))
+            _spawn_background(_trigger_background_classify(scope="all"))
         return SyncResponse(
             success=True,
             updated=updated,
@@ -551,7 +628,7 @@ def create_app(
             if created
             else f"{canonical_name} 已在手动收藏中，已刷新最新仓库信息"
         )
-        asyncio.create_task(
+        _spawn_background(
             _trigger_background_classify(scope="custom", repo_names=[canonical_name])
         )
         return AddCustomRepoResponse(

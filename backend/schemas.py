@@ -227,6 +227,52 @@ class CustomRepoListResponse(BaseModel):
     items: list[CustomRepoItem] = Field(default_factory=list)
 
 
+class CatalogRepoItem(BaseModel):
+    repo_full_name: str
+    name: str
+    owner: str
+    url: str
+    homepage: str | None = None
+    description: str | None = None
+    language: str | None = None
+    stars: int = 0
+    forks: int = 0
+    open_issues: int = 0
+    license: str | None = None
+    topics: list[str] = Field(default_factory=list)
+    default_branch: str = "main"
+    first_seen_date: str | None = None
+    last_seen_date: str | None = None
+    last_pushed_at: str | None = None
+    added_at: str | None = None
+    updated_at: str | None = None
+    is_trending: bool = False
+    is_custom: bool = False
+    status: UserStatus = "unread"
+    custom_tags: list[str] = Field(default_factory=list)
+    has_notes: bool = False
+    ai_summary_zh: str | None = None
+    ai_summary_short: str | None = None
+    has_ai_summary: bool = False
+    category: str | None = None
+    category_source: CategorySource | None = None
+    category_score: float | None = None
+    relevance_score: float | None = None
+
+    @field_validator("stars", "forks", "open_issues", mode="before")
+    @classmethod
+    def _none_to_zero(cls, value: object) -> object:
+        return 0 if value is None else value
+
+
+class AllReposListResponse(BaseModel):
+    total: int
+    db_ready: bool
+    languages: list[str] = Field(default_factory=list)
+    category_counts: dict[str, int] = Field(default_factory=dict)
+    items: list[CatalogRepoItem] = Field(default_factory=list)
+
+
 class AddCustomRepoRequest(BaseModel):
     repo_input: str = Field(..., min_length=1)
     status: UserStatus | None = None

@@ -113,8 +113,10 @@ export function TrendingList() {
   }, []);
 
   const loadTrendingList = useCallback(
-    async (signal?: AbortSignal) => {
-      setLoading(true);
+    async (signal?: AbortSignal, silent = false) => {
+      if (!silent) {
+        setLoading(true);
+      }
       setError(null);
       try {
         const res = await fetchTrending(
@@ -138,7 +140,7 @@ export function TrendingList() {
         if (signal?.aborted) return;
         setError(err instanceof Error ? err.message : "加载榜单失败");
       } finally {
-        if (!signal?.aborted) {
+        if (!signal?.aborted && !silent) {
           setLoading(false);
         }
       }
@@ -155,6 +157,11 @@ export function TrendingList() {
       paramQ,
     ]
   );
+
+  const loadTrendingListRef = useRef(loadTrendingList);
+  useEffect(() => {
+    loadTrendingListRef.current = loadTrendingList;
+  }, [loadTrendingList]);
 
   useEffect(() => {
     if (!paramSemantic || !paramQ.trim()) {
@@ -207,14 +214,14 @@ export function TrendingList() {
           setBatchStatus(st);
           if (st.state !== "running") {
             stopPolling();
-            void loadTrendingList();
+            void loadTrendingListRef.current(undefined, true);
           }
         } catch {
           stopPolling();
         }
       })();
     }, 1500);
-  }, [loadTrendingList, stopPolling]);
+  }, [stopPolling]);
 
   const stopClassifyPolling = useCallback(() => {
     if (classifyPollRef.current !== null) {
@@ -232,14 +239,14 @@ export function TrendingList() {
           setClassifyStatus(st);
           if (st.state !== "running") {
             stopClassifyPolling();
-            void loadTrendingList();
+            void loadTrendingListRef.current(undefined, true);
           }
         } catch {
           stopClassifyPolling();
         }
       })();
     }, 1500);
-  }, [loadTrendingList, stopClassifyPolling]);
+  }, [stopClassifyPolling]);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -291,9 +298,22 @@ export function TrendingList() {
     item: TrendingRepoItem,
     nextCategory: string
   ) {
+    setClassifyError(null);
     try {
-      await updateRepoCategory(item.owner, item.name, nextCategory);
-      void loadTrendingList();
+      const saved = await updateRepoCategory(item.owner, item.name, nextCategory);
+      setItems((prev) =>
+        prev.map((it) =>
+          it.repo_full_name === item.repo_full_name
+            ? {
+                ...it,
+                category: saved.category ?? nextCategory,
+                category_source: saved.category_source ?? "manual",
+                category_score: saved.category_score ?? null,
+              }
+            : it
+        )
+      );
+      void loadTrendingList(undefined, true);
     } catch {
       setClassifyError("修改项目分类失败");
     }
@@ -524,7 +544,10 @@ export function TrendingList() {
         </div>
       )}
 
-      <search className="block rounded-xl border border-slate-200 bg-white p-4 shadow-sm">
+      <div
+        role="search"
+        className="block rounded-xl border border-slate-200 bg-white p-4 shadow-sm"
+      >
         <form
           onSubmit={(e) => {
             e.preventDefault();
@@ -722,7 +745,7 @@ export function TrendingList() {
             <span>语义搜索 (bge-m3)</span>
           </label>
         </div>
-      </search>
+      </div>
 
       {dbReady && categories.length > 0 && (
         <CategoryChips
@@ -736,7 +759,7 @@ export function TrendingList() {
       {paramSemantic && paramQ.trim() && (
         <section className="rounded-xl border border-fuchsia-200 bg-white p-4 shadow-sm">
           <h2 className="text-sm font-semibold text-fuchsia-900">
-            语义搜索结果：{paramQ}
+            语义搜索结果（跨全部历史榜单）：{paramQ}
           </h2>
           {semanticLoading && (
             <p className="mt-2 text-xs text-slate-500">正在通过 bge-m3 检索...</p>

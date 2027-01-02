@@ -12,7 +12,8 @@ import httpx
 
 logger = logging.getLogger(__name__)
 
-_SEGMENT_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9._-]{0,99})$")
+_OWNER_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9._-]{0,99})$")
+_REPO_RE = re.compile(r"^[A-Za-z0-9._-]{1,100}$")
 _RETRY_STATUS_CODES = {502, 503, 504}
 
 
@@ -76,8 +77,8 @@ def parse_github_repo_input(raw: str) -> tuple[str, str]:
     if (
         owner in (".", "..")
         or repo in (".", "..")
-        or not _SEGMENT_RE.match(owner)
-        or not _SEGMENT_RE.match(repo)
+        or not _OWNER_RE.match(owner)
+        or not _REPO_RE.match(repo)
     ):
         raise ValueError(
             "仓库名称格式无效，请检查 owner 与 repo 名称是否正确。"

@@ -43,7 +43,11 @@ export function UserNotePanel({
     setTags(initialMeta.custom_tags);
     setNotes(initialMeta.notes_markdown);
     dirtyRef.current = false;
-  }, [initialMeta.repo_full_name, initialMeta.category]);
+  }, [initialMeta.repo_full_name]);
+
+  useEffect(() => {
+    setCategory(initialMeta.category || "");
+  }, [initialMeta.category]);
 
   useEffect(() => {
     return () => {
@@ -77,7 +81,6 @@ export function UserNotePanel({
       status: nextStatus,
       custom_tags: tags,
       notes_markdown: notes,
-      category: category || null,
     });
   }
 

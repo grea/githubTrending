@@ -380,13 +380,13 @@ class AISummarizer:
         categories: list[dict[str, str]] | None = None,
     ) -> str | None:
         """Ask the configured LLM to pick the single best category key for a repo."""
-        base_url, api_key, model, timeout = self.validate_config()
-        from backend.categories import CATEGORY_DEFINITIONS, is_valid_category
+        from backend.categories import CATEGORY_DEFINITIONS
 
         cat_list = categories or [
             {"key": c["key"], "label": c["label"], "description": c["description"]}
             for c in CATEGORY_DEFINITIONS
         ]
+        valid_keys = {c["key"] for c in cat_list}
         options_text = "\n".join(
             f"- {c['key']}: {c['label']}（{c['description']}）" for c in cat_list
         )
@@ -413,6 +413,7 @@ class AISummarizer:
             {"role": "user", "content": user_prompt},
         ]
         try:
+            base_url, api_key, model, timeout = self.validate_config()
             if self._completion_fn is not None:
                 raw_output = await self._completion_fn(messages, model)
             else:
@@ -437,15 +438,18 @@ class AISummarizer:
                     parsed = json.loads(attempt_text)
                     if isinstance(parsed, dict):
                         cat = str(parsed.get("category") or "").strip()
-                        if is_valid_category(cat):
+                        if cat in valid_keys:
                             return cat
                 except json.JSONDecodeError:
                     continue
-        # Fallback: direct key substring match
+        # Fallback: word-boundary key match (check specific categories before "other")
         low = cleaned.lower()
-        for c in cat_list:
-            if c["key"] in low:
-                return c["key"]
+        ordered_keys = [c["key"] for c in cat_list if c["key"] != "other"] + [
+            c["key"] for c in cat_list if c["key"] == "other"
+        ]
+        for key in ordered_keys:
+            if re.search(rf"(?<![a-z0-9_]){re.escape(key.lower())}(?![a-z0-9_])", low):
+                return key
         return None
 
 

@@ -131,13 +131,20 @@ export function RepoDetail() {
     }
   }
 
+  const returnToCategories = fromPath === "/categories";
   const returnToCustom =
     fromPath === "/custom" ||
     (!fromPath && Boolean(detail?.is_custom) && detail?.snapshots.length === 0);
-  const backHref = returnToCustom
-    ? `/custom${fromSearch}`
-    : `/${fromSearch}`;
-  const backLabel = returnToCustom ? "返回手动收藏" : "返回榜单列表";
+  const backHref = returnToCategories
+    ? `/categories${fromSearch}`
+    : returnToCustom
+      ? `/custom${fromSearch}`
+      : `/${fromSearch}`;
+  const backLabel = returnToCategories
+    ? "返回分类浏览"
+    : returnToCustom
+      ? "返回手动收藏"
+      : "返回榜单列表";
 
   return (
     <div className="space-y-5">

@@ -1,6 +1,8 @@
 import type {
   AddCustomRepoRequest,
   AddCustomRepoResponse,
+  AllReposListResponse,
+  AllReposQueryParams,
   BatchClassifyRequest,
   BatchClassifyStatusResponse,
   BatchSummarizeRequest,
@@ -99,6 +101,40 @@ export function fetchTrending(
   const qs = search.toString();
   return requestJson<TrendingListResponse>(
     qs ? `/api/trending?${qs}` : "/api/trending",
+    { signal }
+  );
+}
+
+export function fetchAllRepos(
+  params: AllReposQueryParams,
+  signal?: AbortSignal
+): Promise<AllReposListResponse> {
+  const search = new URLSearchParams();
+  if (params.category && params.category !== "all") {
+    search.set("category", params.category);
+  }
+  if (params.source && params.source !== "all") {
+    search.set("source", params.source);
+  }
+  if (params.language && params.language !== "all") {
+    search.set("language", params.language);
+  }
+  if (params.status && params.status !== "all") {
+    search.set("status", params.status);
+  }
+  if (params.star_range && params.star_range !== "all") {
+    search.set("star_range", params.star_range);
+  }
+  if (params.sort && params.sort !== "stars") {
+    search.set("sort", params.sort);
+  }
+  if (params.q && params.q.trim()) {
+    search.set("q", params.q.trim());
+  }
+
+  const qs = search.toString();
+  return requestJson<AllReposListResponse>(
+    qs ? `/api/repos?${qs}` : "/api/repos",
     { signal }
   );
 }

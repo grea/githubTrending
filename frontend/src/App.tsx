@@ -1,5 +1,6 @@
-import { Bookmark, Flame } from "lucide-react";
+import { Bookmark, Flame, LayoutGrid } from "lucide-react";
 import { BrowserRouter, Link, NavLink, Route, Routes } from "react-router-dom";
+import { CategoryBrowse } from "./pages/CategoryBrowse";
 import { CustomRepos } from "./pages/CustomRepos";
 import { RepoDetail } from "./pages/RepoDetail";
 import { TrendingList } from "./pages/TrendingList";
@@ -45,6 +46,19 @@ export function App() {
                 <Bookmark className="h-4 w-4" aria-hidden="true" />
                 <span>手动收藏</span>
               </NavLink>
+              <NavLink
+                to="/categories"
+                className={({ isActive }) =>
+                  `inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-sm font-medium transition ${
+                    isActive
+                      ? "bg-indigo-600 text-white"
+                      : "text-slate-600 hover:bg-slate-100 hover:text-slate-900"
+                  }`
+                }
+              >
+                <LayoutGrid className="h-4 w-4" aria-hidden="true" />
+                <span>分类浏览</span>
+              </NavLink>
             </nav>
           </div>
         </header>
@@ -53,6 +67,7 @@ export function App() {
           <Routes>
             <Route path="/" element={<TrendingList />} />
             <Route path="/custom" element={<CustomRepos />} />
+            <Route path="/categories" element={<CategoryBrowse />} />
             <Route path="/repos/:owner/:repo" element={<RepoDetail />} />
           </Routes>
         </main>

@@ -101,8 +101,10 @@ export function CustomRepos() {
   }, [queryInput, paramQ, updateParams]);
 
   const loadCustomRepos = useCallback(
-    async (signal?: AbortSignal) => {
-      setLoading(true);
+    async (signal?: AbortSignal, silent = false) => {
+      if (!silent) {
+        setLoading(true);
+      }
       setError(null);
       try {
         const res = await fetchCustomRepos(
@@ -123,7 +125,7 @@ export function CustomRepos() {
         if (signal?.aborted) return;
         setError(err instanceof Error ? err.message : "加载手动收藏列表失败");
       } finally {
-        if (!signal?.aborted) {
+        if (!signal?.aborted && !silent) {
           setLoading(false);
         }
       }
@@ -138,6 +140,11 @@ export function CustomRepos() {
       paramQ,
     ]
   );
+
+  const loadCustomReposRef = useRef(loadCustomRepos);
+  useEffect(() => {
+    loadCustomReposRef.current = loadCustomRepos;
+  }, [loadCustomRepos]);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -184,14 +191,14 @@ export function CustomRepos() {
           setClassifyStatus(st);
           if (st.state !== "running") {
             stopClassifyPolling();
-            void loadCustomRepos();
+            void loadCustomReposRef.current(undefined, true);
           }
         } catch {
           stopClassifyPolling();
         }
       })();
     }, 1500);
-  }, [loadCustomRepos, stopClassifyPolling]);
+  }, [stopClassifyPolling]);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -230,9 +237,22 @@ export function CustomRepos() {
     item: CustomRepoItem,
     nextCategory: string
   ) {
+    setClassifyError(null);
     try {
-      await updateRepoCategory(item.owner, item.name, nextCategory);
-      void loadCustomRepos();
+      const saved = await updateRepoCategory(item.owner, item.name, nextCategory);
+      setItems((prev) =>
+        prev.map((it) =>
+          it.repo_full_name === item.repo_full_name
+            ? {
+                ...it,
+                category: saved.category ?? nextCategory,
+                category_source: saved.category_source ?? "manual",
+                category_score: saved.category_score ?? null,
+              }
+            : it
+        )
+      );
+      void loadCustomRepos(undefined, true);
     } catch {
       setClassifyError("修改项目分类失败");
     }
@@ -632,7 +652,10 @@ export function CustomRepos() {
       )}
 
       {/* 筛选与搜索栏 */}
-      <search className="block rounded-xl border border-slate-200 bg-white p-4 shadow-sm">
+      <div
+        role="search"
+        className="block rounded-xl border border-slate-200 bg-white p-4 shadow-sm"
+      >
         <form
           onSubmit={(e) => {
             e.preventDefault();
@@ -784,7 +807,7 @@ export function CustomRepos() {
             <span>语义搜索 (bge-m3)</span>
           </label>
         </div>
-      </search>
+      </div>
 
       {categories.length > 0 && (
         <CategoryChips
@@ -798,7 +821,7 @@ export function CustomRepos() {
       {paramSemantic && paramQ.trim() && (
         <section className="rounded-xl border border-fuchsia-200 bg-white p-4 shadow-sm">
           <h2 className="text-sm font-semibold text-fuchsia-900">
-            语义搜索结果：{paramQ}
+            语义搜索结果（手动收藏库）：{paramQ}
           </h2>
           {semanticLoading && (
             <p className="mt-2 text-xs text-slate-500">正在通过 bge-m3 检索...</p>
@@ -960,12 +983,12 @@ export function CustomRepos() {
         {...({ closedby: "any" } as Record<string, string>)}
         className="w-full max-w-md rounded-xl border border-slate-200 bg-white p-6 text-slate-900 shadow-xl"
       >
-        <h1
+        <h2
           id="remove-custom-repo-title"
           className="text-base font-semibold text-slate-900"
         >
           确认移除该项目？
-        </h1>
+        </h2>
         <p className="mt-2 text-sm leading-relaxed text-slate-600">
           将从「手动收藏」列表中移除{" "}
           <span className="font-mono font-medium text-slate-900">

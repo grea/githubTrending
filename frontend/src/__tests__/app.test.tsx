@@ -2,10 +2,12 @@ import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { fetchReadmeContent, resolveRepoRelativeUrl } from "../api/readme";
+import { CategoryBrowse } from "../pages/CategoryBrowse";
 import { CustomRepos } from "../pages/CustomRepos";
 import { RepoDetail } from "../pages/RepoDetail";
 import { TrendingList } from "../pages/TrendingList";
 import type {
+  CatalogRepoItem,
   CustomRepoItem,
   RepoDetailResponse,
   TrendingListResponse,
@@ -278,7 +280,7 @@ describe("RepoDetail page", () => {
     expect(screen.getByText("个人笔记与状态管理")).toBeInTheDocument();
     expect(screen.getByText("README 实时预览（按需加载）")).toBeInTheDocument();
 
-    // Update status triggers PUT /api/repos/acme/alpha/note
+    // Update status triggers PUT /api/repos/acme/alpha/note without overwriting category
     fireEvent.click(screen.getByRole("button", { name: "待试用" }));
     await waitFor(() => {
       expect(fetchSpy).toHaveBeenCalledWith(
@@ -286,6 +288,16 @@ describe("RepoDetail page", () => {
         expect.objectContaining({ method: "PUT" })
       );
     });
+    const notePutCall = fetchSpy.mock.calls.find(
+      ([u, opts]) =>
+        String(u) === "/api/repos/acme/alpha/note" &&
+        (opts as RequestInit | undefined)?.method === "PUT"
+    );
+    expect(notePutCall).toBeDefined();
+    const notePutPayload = JSON.parse(
+      String((notePutCall![1] as RequestInit).body)
+    ) as Record<string, unknown>;
+    expect("category" in notePutPayload).toBe(false);
 
     // README is not fetched until <details> is opened
     const rawReadmeUrl =
@@ -491,6 +503,290 @@ describe("CustomRepos page", () => {
     ).toBeInTheDocument();
     expect(
       await screen.findByText("还没有手动收藏的项目")
+    ).toBeInTheDocument();
+  });
+});
+
+describe("Categories, polling stability, and similar repos", () => {
+  it("does not re-poll batch status endpoints when changing filters on TrendingList", async () => {
+    let classifyStatusCalls = 0;
+    let summarizeStatusCalls = 0;
+
+    const trendingPayload: TrendingListResponse = {
+      date: "2026-12-21",
+      db_ready: true,
+      total: 1,
+      category_counts: { ai_agent: 1 },
+      items: [
+        {
+          repo_full_name: "acme/agent-x",
+          name: "agent-x",
+          owner: "acme",
+          url: "https://github.com/acme/agent-x",
+          homepage: null,
+          description: "Agent framework",
+          language: "Python",
+          rank: 1,
+          stars_total: 2000,
+          stars_today: 100,
+          forks: 50,
+          open_issues: 5,
+          license: "MIT",
+          topics: ["ai-agents"],
+          default_branch: "main",
+          first_seen_date: "2026-12-21",
+          last_seen_date: "2026-12-21",
+          snapshot_date: "2026-12-21",
+          is_new: false,
+          status: "unread",
+          custom_tags: [],
+          has_notes: false,
+          ai_summary_zh: null,
+          ai_summary_short: null,
+          has_ai_summary: false,
+          category: "ai_agent",
+          category_source: "embedding",
+          category_score: 0.91,
+        },
+      ],
+    };
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = String(input);
+      if (url === "/api/dates") {
+        return new Response(JSON.stringify(["2026-12-21"]), { status: 200 });
+      }
+      if (url === "/api/languages") {
+        return new Response(JSON.stringify(["Python"]), { status: 200 });
+      }
+      if (url === "/api/categories") {
+        return new Response(
+          JSON.stringify([
+            { key: "ai_agent", label: "AI / Agent / LLM", description: "Agents" },
+          ]),
+          { status: 200 }
+        );
+      }
+      if (url.startsWith("/api/classify/batch/status")) {
+        classifyStatusCalls += 1;
+        return new Response(
+          JSON.stringify({
+            state: "idle",
+            already_running: false,
+            scope: "all",
+            total: 0,
+            completed: 0,
+            embedded: 0,
+            classified_embedding: 0,
+            classified_llm: 0,
+            classified_rule: 0,
+            skipped_manual: 0,
+            failed: 0,
+            current_repo: null,
+            errors: [],
+            started_at: null,
+            finished_at: null,
+            message: null,
+          }),
+          { status: 200 }
+        );
+      }
+      if (url.startsWith("/api/trending/summarize-batch/status")) {
+        summarizeStatusCalls += 1;
+        return new Response(
+          JSON.stringify({
+            state: "idle",
+            already_running: false,
+            date: null,
+            total: 0,
+            completed: 0,
+            succeeded: 0,
+            failed: 0,
+            current_repo: null,
+            errors: [],
+            started_at: null,
+            finished_at: null,
+            message: null,
+          }),
+          { status: 200 }
+        );
+      }
+      if (url.startsWith("/api/trending")) {
+        return new Response(JSON.stringify(trendingPayload), { status: 200 });
+      }
+      return new Response("Not found", { status: 404 });
+    });
+
+    render(
+      <MemoryRouter>
+        <TrendingList />
+      </MemoryRouter>
+    );
+
+    expect(await screen.findByText("Agent framework")).toBeInTheDocument();
+    expect(classifyStatusCalls).toBe(1);
+    expect(summarizeStatusCalls).toBe(1);
+
+    // Click category chip filter and change status filter -> should NOT re-fetch batch status
+    fireEvent.click(screen.getByRole("button", { name: /AI \/ Agent \/ LLM/ }));
+    fireEvent.change(screen.getByLabelText("个人状态"), {
+      target: { value: "unread" },
+    });
+
+    await waitFor(() => {
+      expect(screen.getByText("Agent framework")).toBeInTheDocument();
+    });
+    expect(classifyStatusCalls).toBe(1);
+    expect(summarizeStatusCalls).toBe(1);
+  });
+
+  it("auto-selects first non-empty category on CategoryBrowse, lists all categories, and switches on click", async () => {
+    const categories = [
+      { key: "voice_audio", label: "语音 / 音频", description: "TTS 与音频" },
+      { key: "video_media", label: "视频 / 图像 / 设计", description: "视频与图像" },
+      { key: "ai_agent", label: "AI / Agent / LLM", description: "大模型与智能体" },
+    ];
+    const allItems: CatalogRepoItem[] = [
+      {
+        repo_full_name: "acme/agent-pro",
+        name: "agent-pro",
+        owner: "acme",
+        url: "https://github.com/acme/agent-pro",
+        homepage: null,
+        description: "Multi-agent orchestrator",
+        language: "Python",
+        stars: 9000,
+        forks: 300,
+        open_issues: 10,
+        license: "MIT",
+        topics: ["ai-agents"],
+        default_branch: "main",
+        first_seen_date: "2026-12-20",
+        last_seen_date: "2026-12-21",
+        added_at: null,
+        updated_at: "2026-12-21T10:00:00+08:00",
+        is_trending: true,
+        is_custom: false,
+        status: "unread",
+        custom_tags: [],
+        has_notes: false,
+        ai_summary_zh: null,
+        ai_summary_short: null,
+        has_ai_summary: false,
+        category: "ai_agent",
+        category_source: "embedding",
+        category_score: 0.9,
+      },
+      {
+        repo_full_name: "acme/video-gen",
+        name: "video-gen",
+        owner: "acme",
+        url: "https://github.com/acme/video-gen",
+        homepage: null,
+        description: "AI video generator",
+        language: "TypeScript",
+        stars: 4500,
+        forks: 120,
+        open_issues: 4,
+        license: "MIT",
+        topics: ["ai-video"],
+        default_branch: "main",
+        first_seen_date: "2026-12-19",
+        last_seen_date: null,
+        added_at: "2026-12-19T10:00:00+08:00",
+        updated_at: "2026-12-19T10:00:00+08:00",
+        is_trending: false,
+        is_custom: true,
+        status: "to_try",
+        custom_tags: [],
+        has_notes: false,
+        ai_summary_zh: null,
+        ai_summary_short: null,
+        has_ai_summary: false,
+        category: "video_media",
+        category_source: "manual",
+        category_score: null,
+      },
+    ];
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = String(input);
+      if (url === "/api/categories") {
+        return new Response(JSON.stringify(categories), { status: 200 });
+      }
+      if (url.startsWith("/api/classify/batch/status")) {
+        return new Response(
+          JSON.stringify({
+            state: "idle",
+            already_running: false,
+            scope: "all",
+            total: 0,
+            completed: 0,
+            embedded: 0,
+            classified_embedding: 0,
+            classified_llm: 0,
+            classified_rule: 0,
+            skipped_manual: 0,
+            failed: 0,
+            current_repo: null,
+            errors: [],
+            started_at: null,
+            finished_at: null,
+            message: null,
+          }),
+          { status: 200 }
+        );
+      }
+      if (url.startsWith("/api/repos")) {
+        const parsed = new URL(url, "http://localhost");
+        const cat = parsed.searchParams.get("category");
+        const filtered =
+          !cat || cat === "all"
+            ? allItems
+            : allItems.filter((it) => it.category === cat);
+        return new Response(
+          JSON.stringify({
+            total: filtered.length,
+            db_ready: true,
+            languages: ["Python", "TypeScript"],
+            category_counts: { video_media: 1, ai_agent: 1 },
+            items: filtered,
+          }),
+          { status: 200 }
+        );
+      }
+      return new Response("Not found", { status: 404 });
+    });
+
+    render(
+      <MemoryRouter initialEntries={["/categories"]}>
+        <Routes>
+          <Route path="/categories" element={<CategoryBrowse />} />
+        </Routes>
+      </MemoryRouter>
+    );
+
+    // voice_audio has 0 items, so video_media (first non-empty) is auto-selected
+    expect(await screen.findByText("AI video generator")).toBeInTheDocument();
+    expect(screen.queryByText("Multi-agent orchestrator")).not.toBeInTheDocument();
+
+    // All 3 categories (including 0-count voice_audio) are rendered
+    const voiceBtn = screen.getByRole("button", { name: /语音 \/ 音频/ });
+    const videoBtn = screen.getByRole("button", { name: /视频 \/ 图像 \/ 设计/ });
+    const aiBtn = screen.getByRole("button", { name: /AI \/ Agent \/ LLM/ });
+    expect(voiceBtn).toBeInTheDocument();
+    expect(videoBtn).toHaveAttribute("aria-pressed", "true");
+
+    // Click AI / Agent / LLM -> displays its project
+    fireEvent.click(aiBtn);
+    expect(await screen.findByText("Multi-agent orchestrator")).toBeInTheDocument();
+    expect(screen.queryByText("AI video generator")).not.toBeInTheDocument();
+    expect(aiBtn).toHaveAttribute("aria-pressed", "true");
+
+    // Click empty category -> shows empty state
+    fireEvent.click(voiceBtn);
+    expect(
+      await screen.findByText("「语音 / 音频」下暂时还没有项目。")
     ).toBeInTheDocument();
   });
 });
