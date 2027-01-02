@@ -1,20 +1,30 @@
 import { Flame, Sparkles, Star } from "lucide-react";
 import { Link } from "react-router-dom";
-import type { TrendingRepoItem } from "../types";
+import type { CategoryDefinition, TrendingRepoItem } from "../types";
+import { isHighlyRelevant } from "../utils/grouping";
+import { CategoryBadge } from "./CategoryBadge";
 import { StatusBadge } from "./StatusBadge";
 
 interface RepoCardProps {
   item: TrendingRepoItem;
   returnSearch: string;
+  categories?: CategoryDefinition[];
+  onCategoryChange?: (item: TrendingRepoItem, nextCategory: string) => void;
 }
 
 function formatNumber(n: number): string {
   return new Intl.NumberFormat("en-US").format(n);
 }
 
-export function RepoCard({ item, returnSearch }: RepoCardProps) {
+export function RepoCard({
+  item,
+  returnSearch,
+  categories = [],
+  onCategoryChange,
+}: RepoCardProps) {
   const summaryText = item.ai_summary_short || item.ai_summary_zh;
   const displayDesc = summaryText || item.description || "暂无项目简介";
+  const highRel = isHighlyRelevant(item.relevance_score);
 
   return (
     <article className="group rounded-xl border border-slate-200 bg-white p-4 shadow-sm transition hover:border-blue-300 hover:shadow-md">
@@ -41,6 +51,27 @@ export function RepoCard({ item, returnSearch }: RepoCardProps) {
         </div>
 
         <div className="flex shrink-0 items-center gap-2">
+          {highRel && (
+            <span
+              title={`与你的收藏/待试用项目相似度 ${Math.round((item.relevance_score || 0) * 100)}%`}
+              className="inline-flex items-center rounded-full bg-rose-50 px-2 py-0.5 text-[11px] font-medium text-rose-700 ring-1 ring-inset ring-rose-200"
+            >
+              相关 {Math.round((item.relevance_score || 0) * 100)}%
+            </span>
+          )}
+          {categories.length > 0 && (
+            <CategoryBadge
+              category={item.category}
+              categorySource={item.category_source}
+              categoryScore={item.category_score}
+              categories={categories}
+              onChange={
+                onCategoryChange
+                  ? (next) => onCategoryChange(item, next)
+                  : undefined
+              }
+            />
+          )}
           <StatusBadge status={item.status} />
         </div>
       </div>

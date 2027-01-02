@@ -373,6 +373,81 @@ class AISummarizer:
             notes_db_path=notes_db_path,
         )
 
+    async def classify_repo(
+        self,
+        repo: dict[str, Any],
+        ai_summary: dict[str, Any] | None = None,
+        categories: list[dict[str, str]] | None = None,
+    ) -> str | None:
+        """Ask the configured LLM to pick the single best category key for a repo."""
+        base_url, api_key, model, timeout = self.validate_config()
+        from backend.categories import CATEGORY_DEFINITIONS, is_valid_category
+
+        cat_list = categories or [
+            {"key": c["key"], "label": c["label"], "description": c["description"]}
+            for c in CATEGORY_DEFINITIONS
+        ]
+        options_text = "\n".join(
+            f"- {c['key']}: {c['label']}（{c['description']}）" for c in cat_list
+        )
+        zh_summary = (ai_summary or {}).get("ai_summary_zh") or "无"
+        features = (ai_summary or {}).get("ai_features") or []
+        feat_str = "；".join(str(f) for f in features[:5]) if features else "无"
+        topics = ", ".join(str(t) for t in (repo.get("topics") or [])) or "无"
+
+        system_prompt = (
+            "你是一个开源项目分类助手。请从给定候选分类中选出最贴切的一个分类 key。"
+            '仅输出合法 JSON，格式为：{"category": "<key>"}，不要附加任何解释或 Markdown。'
+        )
+        user_prompt = (
+            f"候选分类：\n{options_text}\n\n"
+            f"仓库：{repo.get('repo_full_name')}\n"
+            f"语言：{repo.get('language') or '未知'}\n"
+            f"简介：{repo.get('description') or '无'}\n"
+            f"Topics：{topics}\n"
+            f"中文摘要：{zh_summary}\n"
+            f"核心特性：{feat_str}\n"
+        )
+        messages = [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_prompt},
+        ]
+        try:
+            if self._completion_fn is not None:
+                raw_output = await self._completion_fn(messages, model)
+            else:
+                raw_output = await self._call_openai_chat(
+                    messages=messages,
+                    model=model,
+                    base_url=base_url,
+                    api_key=api_key,
+                    timeout=timeout,
+                )
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("LLM category review failed for %s: %s", repo.get("repo_full_name"), exc)
+            return None
+
+        cleaned = _strip_reasoning_and_fences(raw_output)
+        start = cleaned.find("{")
+        end = cleaned.rfind("}")
+        if 0 <= start < end:
+            candidate = cleaned[start : end + 1]
+            for attempt_text in (candidate, _TRAILING_COMMA_RE.sub(r"\1", candidate)):
+                try:
+                    parsed = json.loads(attempt_text)
+                    if isinstance(parsed, dict):
+                        cat = str(parsed.get("category") or "").strip()
+                        if is_valid_category(cat):
+                            return cat
+                except json.JSONDecodeError:
+                    continue
+        # Fallback: direct key substring match
+        low = cleaned.lower()
+        for c in cat_list:
+            if c["key"] in low:
+                return c["key"]
+        return None
+
 
 class BatchSummarizeManager:
     """In-memory single-task mutex queue for sequential local batch summarization."""

@@ -2,9 +2,14 @@ import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { fetchReadmeContent, resolveRepoRelativeUrl } from "../api/readme";
+import { CustomRepos } from "../pages/CustomRepos";
 import { RepoDetail } from "../pages/RepoDetail";
 import { TrendingList } from "../pages/TrendingList";
-import type { RepoDetailResponse, TrendingListResponse } from "../types";
+import type {
+  CustomRepoItem,
+  RepoDetailResponse,
+  TrendingListResponse,
+} from "../types";
 
 afterEach(() => {
   vi.restoreAllMocks();
@@ -265,6 +270,9 @@ describe("RepoDetail page", () => {
     expect(
       await screen.findByText("用于任务编排的轻量工具。")
     ).toBeInTheDocument();
+    const titleLink = screen.getByRole("link", { name: /acme\s*\/\s*alpha/i });
+    expect(titleLink).toHaveAttribute("href", "https://github.com/acme/alpha");
+    expect(titleLink).toHaveAttribute("target", "_blank");
     expect(screen.getByText("榜单与增长趋势")).toBeInTheDocument();
     expect(screen.getByText("项目基础元数据")).toBeInTheDocument();
     expect(screen.getByText("个人笔记与状态管理")).toBeInTheDocument();
@@ -297,5 +305,192 @@ describe("RepoDetail page", () => {
       "src",
       "https://raw.githubusercontent.com/acme/alpha/main/logo.png"
     );
+  });
+
+  it("renders custom-only repo detail with manual badge and overview", async () => {
+    const customDetail: RepoDetailResponse = {
+      repo: {
+        repo_full_name: "astral-sh/uv",
+        name: "uv",
+        owner: "astral-sh",
+        url: "https://github.com/astral-sh/uv",
+        homepage: null,
+        description: "Fast Python package manager",
+        language: "Rust",
+        stars: 42000,
+        forks: 1200,
+        open_issues: 300,
+        license: "MIT",
+        topics: ["rust", "python"],
+        repo_created_at: "2023-10-01T00:00:00Z",
+        last_pushed_at: "2026-12-27T00:00:00Z",
+        latest_release: "0.5.10",
+        default_branch: "main",
+        first_seen_date: "2026-12-28",
+        last_seen_date: "2026-12-28",
+        updated_at: "2026-12-28T10:00:00+08:00",
+      },
+      stats: {
+        first_seen_date: "2026-12-28",
+        total_days: 0,
+        best_rank: null,
+      },
+      snapshots: [],
+      user_meta: {
+        repo_full_name: "astral-sh/uv",
+        status: "to_try",
+        custom_tags: ["#工具"],
+        notes_markdown: "",
+        updated_at: "2026-12-28T10:00:00+08:00",
+      },
+      ai_summary: null,
+      is_custom: true,
+      added_at: "2026-12-28T10:00:00+08:00",
+    };
+
+    vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
+      new Response(JSON.stringify(customDetail), { status: 200 })
+    );
+
+    render(
+      <MemoryRouter initialEntries={["/repos/astral-sh/uv"]}>
+        <Routes>
+          <Route path="/repos/:owner/:repo" element={<RepoDetail />} />
+        </Routes>
+      </MemoryRouter>
+    );
+
+    expect(await screen.findByText("手动收藏概况")).toBeInTheDocument();
+    expect(screen.getByText("手动收藏")).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "返回手动收藏" })).toHaveAttribute(
+      "href",
+      "/custom"
+    );
+    expect(screen.getByText("42,000")).toBeInTheDocument();
+  });
+});
+
+describe("CustomRepos page", () => {
+  it("adds, refreshes, and removes manually tracked repositories", async () => {
+    const uvItem: CustomRepoItem = {
+      repo_full_name: "astral-sh/uv",
+      name: "uv",
+      owner: "astral-sh",
+      url: "https://github.com/astral-sh/uv",
+      homepage: null,
+      description: "Fast Python package manager",
+      language: "Rust",
+      stars: 42000,
+      forks: 1200,
+      open_issues: 300,
+      license: "MIT",
+      topics: ["rust"],
+      default_branch: "main",
+      added_at: "2026-12-28T10:00:00+08:00",
+      updated_at: "2026-12-28T10:00:00+08:00",
+      status: "to_try",
+      custom_tags: [],
+      has_notes: false,
+      ai_summary_zh: null,
+      ai_summary_short: null,
+      has_ai_summary: false,
+    };
+
+    let storedItems: CustomRepoItem[] = [];
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url.startsWith("/api/custom-repos") && (!init?.method || init.method === "GET")) {
+        return new Response(
+          JSON.stringify({
+            total: storedItems.length,
+            languages: storedItems.length ? ["Rust"] : [],
+            items: storedItems,
+          }),
+          { status: 200 }
+        );
+      }
+      if (url === "/api/custom-repos" && init?.method === "POST") {
+        storedItems = [uvItem];
+        return new Response(
+          JSON.stringify({
+            created: true,
+            message: "已添加 astral-sh/uv 到手动收藏",
+            item: uvItem,
+          }),
+          { status: 200 }
+        );
+      }
+      if (url === "/api/custom-repos/astral-sh/uv/refresh" && init?.method === "POST") {
+        const refreshed = { ...uvItem, stars: 43000 };
+        storedItems = [refreshed];
+        return new Response(JSON.stringify(refreshed), { status: 200 });
+      }
+      if (url === "/api/custom-repos/astral-sh/uv" && init?.method === "DELETE") {
+        storedItems = [];
+        return new Response(
+          JSON.stringify({ deleted: true, repo_full_name: "astral-sh/uv" }),
+          { status: 200 }
+        );
+      }
+      return new Response("Not found", { status: 404 });
+    });
+
+    render(
+      <MemoryRouter initialEntries={["/custom"]}>
+        <Routes>
+          <Route path="/custom" element={<CustomRepos />} />
+        </Routes>
+      </MemoryRouter>
+    );
+
+    expect(
+      await screen.findByText("还没有手动收藏的项目")
+    ).toBeInTheDocument();
+
+    // Submit empty input shows validation error
+    fireEvent.click(screen.getByRole("button", { name: "添加项目" }));
+    expect(
+      screen.getByText("请输入 GitHub 仓库链接或 owner/repo。")
+    ).toBeInTheDocument();
+
+    // Add repo via URL
+    fireEvent.change(screen.getByLabelText(/仓库链接或 owner\/repo/), {
+      target: { value: "https://github.com/astral-sh/uv" },
+    });
+    fireEvent.change(screen.getByLabelText("初始状态"), {
+      target: { value: "to_try" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "添加项目" }));
+
+    expect(
+      await screen.findByText("已添加 astral-sh/uv 到手动收藏")
+    ).toBeInTheDocument();
+    expect(screen.getByText("Fast Python package manager")).toBeInTheDocument();
+    expect(screen.getByText("42,000")).toBeInTheDocument();
+
+    // Refresh repo metadata
+    fireEvent.click(
+      screen.getByRole("button", { name: "刷新 astral-sh/uv 仓库信息" })
+    );
+    expect(await screen.findByText("43,000")).toBeInTheDocument();
+
+    // Remove repo via confirmation dialog
+    fireEvent.click(
+      screen.getByRole("button", { name: "从手动收藏移除 astral-sh/uv" })
+    );
+    const dialog = screen
+      .getByText("确认移除该项目？")
+      .closest("dialog") as HTMLDialogElement;
+    expect(dialog).not.toBeNull();
+    dialog.returnValue = "confirm";
+    fireEvent(dialog, new Event("close"));
+
+    expect(
+      await screen.findByText("已将 astral-sh/uv 从手动收藏移除")
+    ).toBeInTheDocument();
+    expect(
+      await screen.findByText("还没有手动收藏的项目")
+    ).toBeInTheDocument();
   });
 });

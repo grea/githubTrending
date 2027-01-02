@@ -1,8 +1,19 @@
 import type {
+  AddCustomRepoRequest,
+  AddCustomRepoResponse,
+  BatchClassifyRequest,
+  BatchClassifyStatusResponse,
   BatchSummarizeRequest,
   BatchSummarizeStatusResponse,
+  CategoryDefinition,
+  CustomRepoItem,
+  CustomRepoListResponse,
+  CustomReposQueryParams,
+  DeleteCustomRepoResponse,
   RepoAISummary,
   RepoDetailResponse,
+  SemanticSearchResponse,
+  SimilarRepoItem,
   SyncResponse,
   TrendingListResponse,
   TrendingQueryParams,
@@ -55,6 +66,12 @@ export function fetchLanguages(signal?: AbortSignal): Promise<string[]> {
   return requestJson<string[]>("/api/languages", { signal });
 }
 
+export function fetchCategories(
+  signal?: AbortSignal
+): Promise<CategoryDefinition[]> {
+  return requestJson<CategoryDefinition[]>("/api/categories", { signal });
+}
+
 export function fetchTrending(
   params: TrendingQueryParams,
   signal?: AbortSignal
@@ -66,6 +83,15 @@ export function fetchTrending(
   }
   if (params.status && params.status !== "all") {
     search.set("status", params.status);
+  }
+  if (params.category && params.category !== "all") {
+    search.set("category", params.category);
+  }
+  if (params.star_range && params.star_range !== "all") {
+    search.set("star_range", params.star_range);
+  }
+  if (params.sort && params.sort !== "rank") {
+    search.set("sort", params.sort);
   }
   if (params.only_new) search.set("only_new", "true");
   if (params.q && params.q.trim()) search.set("q", params.q.trim());
@@ -99,6 +125,67 @@ export function updateRepoNote(
       method: "PUT",
       body: JSON.stringify(payload),
     }
+  );
+}
+
+export function updateRepoCategory(
+  owner: string,
+  repo: string,
+  category: string
+): Promise<UserRepoMeta> {
+  return requestJson<UserRepoMeta>(
+    `/api/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/category`,
+    {
+      method: "PATCH",
+      body: JSON.stringify({ category }),
+    }
+  );
+}
+
+export function fetchSimilarRepos(
+  owner: string,
+  repo: string,
+  topK = 5,
+  signal?: AbortSignal
+): Promise<SimilarRepoItem[]> {
+  return requestJson<SimilarRepoItem[]>(
+    `/api/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/similar?top_k=${topK}`,
+    { signal }
+  );
+}
+
+export function startBatchClassify(
+  payload: BatchClassifyRequest
+): Promise<BatchClassifyStatusResponse> {
+  return requestJson<BatchClassifyStatusResponse>("/api/classify/batch", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export function fetchBatchClassifyStatus(
+  signal?: AbortSignal
+): Promise<BatchClassifyStatusResponse> {
+  return requestJson<BatchClassifyStatusResponse>(
+    "/api/classify/batch/status",
+    { signal }
+  );
+}
+
+export function semanticSearchRepos(
+  q: string,
+  scope: "all" | "trending" | "custom" = "all",
+  topK = 20,
+  signal?: AbortSignal
+): Promise<SemanticSearchResponse> {
+  const search = new URLSearchParams({
+    q: q.trim(),
+    scope,
+    top_k: String(topK),
+  });
+  return requestJson<SemanticSearchResponse>(
+    `/api/search/semantic?${search.toString()}`,
+    { signal }
   );
 }
 
@@ -137,4 +224,64 @@ export function fetchBatchSummarizeStatus(
 
 export function syncTrendingData(): Promise<SyncResponse> {
   return requestJson<SyncResponse>("/api/sync", { method: "POST" });
+}
+
+export function fetchCustomRepos(
+  params: CustomReposQueryParams,
+  signal?: AbortSignal
+): Promise<CustomRepoListResponse> {
+  const search = new URLSearchParams();
+  if (params.language && params.language !== "all") {
+    search.set("language", params.language);
+  }
+  if (params.status && params.status !== "all") {
+    search.set("status", params.status);
+  }
+  if (params.category && params.category !== "all") {
+    search.set("category", params.category);
+  }
+  if (params.star_range && params.star_range !== "all") {
+    search.set("star_range", params.star_range);
+  }
+  if (params.sort && params.sort !== "added_at") {
+    search.set("sort", params.sort);
+  }
+  if (params.q && params.q.trim()) {
+    search.set("q", params.q.trim());
+  }
+
+  const qs = search.toString();
+  return requestJson<CustomRepoListResponse>(
+    qs ? `/api/custom-repos?${qs}` : "/api/custom-repos",
+    { signal }
+  );
+}
+
+export function addCustomRepo(
+  payload: AddCustomRepoRequest
+): Promise<AddCustomRepoResponse> {
+  return requestJson<AddCustomRepoResponse>("/api/custom-repos", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export function refreshCustomRepo(
+  owner: string,
+  repo: string
+): Promise<CustomRepoItem> {
+  return requestJson<CustomRepoItem>(
+    `/api/custom-repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/refresh`,
+    { method: "POST" }
+  );
+}
+
+export function deleteCustomRepo(
+  owner: string,
+  repo: string
+): Promise<DeleteCustomRepoResponse> {
+  return requestJson<DeleteCustomRepoResponse>(
+    `/api/custom-repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}`,
+    { method: "DELETE" }
+  );
 }

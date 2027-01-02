@@ -248,8 +248,14 @@ fi
 # 步骤 8：启动后端与前端服务
 # ---------------------------------------------------------------------------
 log "启动后端 FastAPI：http://${BACKEND_HOST}:${BACKEND_PORT} ..."
-"${PY}" -m uvicorn backend.main:app \
-    --host "${BACKEND_HOST}" --port "${BACKEND_PORT}" &
+if [ "${MODE}" = "dev" ]; then
+    "${PY}" -m uvicorn backend.main:app \
+        --host "${BACKEND_HOST}" --port "${BACKEND_PORT}" \
+        --reload --reload-dir "${REPO_ROOT}/backend" &
+else
+    "${PY}" -m uvicorn backend.main:app \
+        --host "${BACKEND_HOST}" --port "${BACKEND_PORT}" &
+fi
 BACKEND_PID=$!
 
 # 注意：必须在 frontend/ 目录下启动 vite，Tailwind v3 的 content 相对 glob

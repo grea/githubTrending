@@ -19,6 +19,16 @@
   }
 }
 
+dialog:modal {
+  overscroll-behavior: contain;
+}
+
+dialog::backdrop {
+  overflow: hidden;
+  overscroll-behavior: contain;
+  background-color: rgb(15 23 42 / 0.45);
+}
+
 /* Native details disclosure styling and progressive-enhancement animation */
 details.readme-disclosure > summary {
   list-style: none;

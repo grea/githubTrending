@@ -2,18 +2,29 @@ import { useEffect, useRef, useState } from "react";
 import { Plus, Save, X } from "lucide-react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
-import type { UpdateUserNoteRequest, UserRepoMeta, UserStatus } from "../types";
+import type {
+  CategoryDefinition,
+  UpdateUserNoteRequest,
+  UserRepoMeta,
+  UserStatus,
+} from "../types";
 import { STATUS_CONFIG, STATUS_ORDER } from "./StatusBadge";
 
 const PRESET_TAGS = ["#工作可用", "#灵感参考", "#待深入"];
 
 interface UserNotePanelProps {
   initialMeta: UserRepoMeta;
+  categories?: CategoryDefinition[];
   onSave: (payload: UpdateUserNoteRequest) => Promise<UserRepoMeta>;
 }
 
-export function UserNotePanel({ initialMeta, onSave }: UserNotePanelProps) {
+export function UserNotePanel({
+  initialMeta,
+  categories = [],
+  onSave,
+}: UserNotePanelProps) {
   const [status, setStatus] = useState<UserStatus>(initialMeta.status);
+  const [category, setCategory] = useState<string>(initialMeta.category || "");
   const [tags, setTags] = useState<string[]>(initialMeta.custom_tags);
   const [notes, setNotes] = useState<string>(initialMeta.notes_markdown);
   const [tagInput, setTagInput] = useState("");
@@ -28,10 +39,11 @@ export function UserNotePanel({ initialMeta, onSave }: UserNotePanelProps) {
 
   useEffect(() => {
     setStatus(initialMeta.status);
+    setCategory(initialMeta.category || "");
     setTags(initialMeta.custom_tags);
     setNotes(initialMeta.notes_markdown);
     dirtyRef.current = false;
-  }, [initialMeta.repo_full_name]);
+  }, [initialMeta.repo_full_name, initialMeta.category]);
 
   useEffect(() => {
     return () => {
@@ -65,6 +77,17 @@ export function UserNotePanel({ initialMeta, onSave }: UserNotePanelProps) {
       status: nextStatus,
       custom_tags: tags,
       notes_markdown: notes,
+      category: category || null,
+    });
+  }
+
+  function handleCategoryChange(nextCategory: string) {
+    setCategory(nextCategory);
+    void persist({
+      status,
+      custom_tags: tags,
+      notes_markdown: notes,
+      category: nextCategory || null,
     });
   }
 
@@ -184,6 +207,41 @@ export function UserNotePanel({ initialMeta, onSave }: UserNotePanelProps) {
           })}
         </div>
       </fieldset>
+
+      {categories.length > 0 && (
+        <div className="mt-4">
+          <label
+            htmlFor="repo-category-select"
+            className="block text-xs font-medium text-slate-600"
+          >
+            功能分类
+            {initialMeta.category_source && (
+              <span className="ml-1.5 font-normal text-slate-400">
+                （来源：{initialMeta.category_source === "manual"
+                  ? "手动指定"
+                  : initialMeta.category_source === "llm"
+                    ? "LLM 复核"
+                    : initialMeta.category_source === "embedding"
+                      ? "bge-m3 语义"
+                      : "规则兜底"}）
+              </span>
+            )}
+          </label>
+          <select
+            id="repo-category-select"
+            value={category}
+            onChange={(e) => handleCategoryChange(e.target.value)}
+            className="mt-1.5 rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-sm text-slate-900"
+          >
+            <option value="">未分类</option>
+            {categories.map((cat) => (
+              <option key={cat.key} value={cat.key}>
+                {cat.label}
+              </option>
+            ))}
+          </select>
+        </div>
+      )}
 
       {/* Custom tags */}
       <div className="mt-5">

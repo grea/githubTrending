@@ -2,6 +2,60 @@ export type UserStatus = "unread" | "read" | "to_try" | "archived";
 
 export type BatchState = "idle" | "running" | "completed" | "error";
 
+export type CategorySource = "manual" | "llm" | "embedding" | "rule";
+
+export type GroupByOption = "none" | "category" | "status" | "language" | "star_bucket";
+
+export interface CategoryDefinition {
+  key: string;
+  label: string;
+  description: string;
+}
+
+export interface BatchClassifyRequest {
+  scope?: "all" | "trending" | "custom";
+  force?: boolean;
+  llm_fallback?: boolean;
+}
+
+export interface BatchClassifyStatusResponse {
+  state: BatchState;
+  already_running: boolean;
+  scope: string;
+  total: number;
+  completed: number;
+  embedded: number;
+  classified_embedding: number;
+  classified_llm: number;
+  classified_rule: number;
+  skipped_manual: number;
+  failed: number;
+  current_repo: string | null;
+  errors: BatchErrorItem[];
+  started_at: string | null;
+  finished_at: string | null;
+  message: string | null;
+}
+
+export interface SimilarRepoItem {
+  repo_full_name: string;
+  owner: string;
+  name: string;
+  description: string | null;
+  language: string | null;
+  stars: number;
+  category: string | null;
+  status: UserStatus;
+  ai_summary_zh: string | null;
+  similarity: number;
+}
+
+export interface SemanticSearchResponse {
+  query: string;
+  total: number;
+  items: SimilarRepoItem[];
+}
+
 export interface TrendingRepoItem {
   repo_full_name: string;
   name: string;
@@ -28,12 +82,17 @@ export interface TrendingRepoItem {
   ai_summary_zh: string | null;
   ai_summary_short: string | null;
   has_ai_summary: boolean;
+  category?: string | null;
+  category_source?: CategorySource | null;
+  category_score?: number | null;
+  relevance_score?: number | null;
 }
 
 export interface TrendingListResponse {
   date: string | null;
   db_ready: boolean;
   total: number;
+  category_counts?: Record<string, number>;
   items: TrendingRepoItem[];
 }
 
@@ -78,6 +137,9 @@ export interface UserRepoMeta {
   status: UserStatus;
   custom_tags: string[];
   notes_markdown: string;
+  category?: string | null;
+  category_source?: CategorySource | null;
+  category_score?: number | null;
   updated_at: string | null;
 }
 
@@ -96,12 +158,78 @@ export interface RepoDetailResponse {
   snapshots: DailySnapshotPoint[];
   user_meta: UserRepoMeta;
   ai_summary: RepoAISummary | null;
+  is_custom?: boolean;
+  added_at?: string | null;
+}
+
+export interface CustomRepoItem {
+  repo_full_name: string;
+  name: string;
+  owner: string;
+  url: string;
+  homepage: string | null;
+  description: string | null;
+  language: string | null;
+  stars: number;
+  forks: number;
+  open_issues: number;
+  license: string | null;
+  topics: string[];
+  default_branch: string;
+  last_pushed_at?: string | null;
+  added_at: string;
+  updated_at: string;
+  status: UserStatus;
+  custom_tags: string[];
+  has_notes: boolean;
+  ai_summary_zh: string | null;
+  ai_summary_short: string | null;
+  has_ai_summary: boolean;
+  category?: string | null;
+  category_source?: CategorySource | null;
+  category_score?: number | null;
+  relevance_score?: number | null;
+}
+
+export interface CustomRepoListResponse {
+  total: number;
+  languages: string[];
+  category_counts?: Record<string, number>;
+  items: CustomRepoItem[];
+}
+
+export interface AddCustomRepoRequest {
+  repo_input: string;
+  status?: UserStatus;
+  custom_tags?: string[];
+  notes_markdown?: string;
+}
+
+export interface AddCustomRepoResponse {
+  created: boolean;
+  message: string;
+  item: CustomRepoItem;
+}
+
+export interface DeleteCustomRepoResponse {
+  deleted: boolean;
+  repo_full_name: string;
+}
+
+export interface CustomReposQueryParams {
+  language?: string;
+  status?: string;
+  category?: string;
+  star_range?: string;
+  sort?: string;
+  q?: string;
 }
 
 export interface UpdateUserNoteRequest {
   status: UserStatus;
   custom_tags: string[];
   notes_markdown: string;
+  category?: string | null;
 }
 
 export interface BatchSummarizeRequest {
@@ -142,6 +270,9 @@ export interface TrendingQueryParams {
   date?: string;
   language?: string;
   status?: string;
+  category?: string;
+  star_range?: string;
+  sort?: string;
   only_new?: boolean;
   q?: string;
 }

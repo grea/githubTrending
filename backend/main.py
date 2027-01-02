@@ -19,14 +19,44 @@ from backend.ai_summarizer import (
     AISummarizerServiceError,
     BatchSummarizeManager,
 )
+from backend.categories import (
+    PUBLIC_CATEGORY_DEFINITIONS,
+    is_valid_category,
+)
+from backend.embeddings import (
+    BatchClassifyManager,
+    EmbeddingClient,
+    EmbeddingConfigError,
+    EmbeddingServiceError,
+    find_similar_repos,
+    semantic_search_repos,
+)
+from backend.github_repo import (
+    GitHubRepoFetcher,
+    GitHubRepoNotFoundError,
+    GitHubRepoRateLimitError,
+    GitHubRepoServiceError,
+    parse_github_repo_input,
+)
 from backend.schemas import (
+    AddCustomRepoRequest,
+    AddCustomRepoResponse,
+    BatchClassifyRequest,
+    BatchClassifyStatusResponse,
     BatchSummarizeRequest,
     BatchSummarizeStatusResponse,
+    CategoryDefinition,
+    CustomRepoItem,
+    CustomRepoListResponse,
+    DeleteCustomRepoResponse,
     HealthResponse,
     RepoAISummary,
     RepoDetailResponse,
+    SemanticSearchResponse,
+    SimilarRepoItem,
     SyncResponse,
     TrendingListResponse,
+    UpdateCategoryRequest,
     UpdateUserNoteRequest,
     UserRepoMeta,
 )
@@ -112,11 +142,33 @@ def create_app(
     notes_db_path: Path | str | None = None,
     summarizer: AISummarizer | None = None,
     git_pull_runner: GitPullRunner | None = None,
+    github_fetcher: GitHubRepoFetcher | None = None,
+    embedding_client: EmbeddingClient | None = None,
 ) -> FastAPI:
     """Build and configure the FastAPI application instance."""
     ai_summarizer = summarizer or AISummarizer()
     batch_manager = BatchSummarizeManager()
+    classify_manager = BatchClassifyManager()
+    embed_client = embedding_client or EmbeddingClient()
     pull_runner = git_pull_runner or default_git_pull_runner
+    repo_fetcher = github_fetcher or GitHubRepoFetcher()
+
+    async def _trigger_background_classify(
+        scope: str = "all",
+        repo_names: list[str] | None = None,
+    ) -> None:
+        try:
+            await classify_manager.start_batch(
+                embedding_client=embed_client,
+                summarizer=ai_summarizer,
+                scope=scope,
+                force=False,
+                repo_names=repo_names,
+                trending_db_path=trending_db_path,
+                notes_db_path=notes_db_path,
+            )
+        except Exception:  # noqa: BLE001 - best-effort auto trigger
+            pass
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
@@ -151,11 +203,18 @@ def create_app(
     async def get_languages() -> list[str]:
         return backend_db.list_languages(trending_db_path=trending_db_path)
 
+    @application.get("/api/categories", response_model=list[CategoryDefinition])
+    async def get_categories() -> list[CategoryDefinition]:
+        return [CategoryDefinition(**c) for c in PUBLIC_CATEGORY_DEFINITIONS]
+
     @application.get("/api/trending", response_model=TrendingListResponse)
     async def get_trending(
         date: str | None = Query(default=None),
         language: str | None = Query(default=None),
         status: str | None = Query(default=None),
+        category: str | None = Query(default=None),
+        star_range: str | None = Query(default=None),
+        sort: str = Query(default="rank"),
         only_new: bool = Query(default=False),
         q: str | None = Query(default=None),
     ) -> TrendingListResponse:
@@ -178,6 +237,9 @@ def create_app(
             snapshot_date=date,
             language=norm_language,
             status=norm_status,
+            category=category,
+            star_range=star_range,
+            sort_by=sort,
             only_new=only_new,
             q=q,
             trending_db_path=trending_db_path,
@@ -188,6 +250,7 @@ def create_app(
             date=merged["date"],
             db_ready=merged["db_ready"],
             total=len(items),
+            category_counts=merged.get("category_counts", {}),
             items=items,
         )
 
@@ -208,14 +271,102 @@ def create_app(
         owner: str, repo: str, payload: UpdateUserNoteRequest
     ) -> UserRepoMeta:
         repo_full_name = f"{owner}/{repo}"
+        if payload.category is not None and not is_valid_category(payload.category):
+            raise HTTPException(
+                status_code=422, detail=f"无效的分类 key: {payload.category}"
+            )
         saved = backend_db.upsert_user_meta(
             repo_full_name=repo_full_name,
             status=payload.status,
             custom_tags=payload.custom_tags,
             notes_markdown=payload.notes_markdown,
+            category=payload.category,
+            category_source="manual" if payload.category is not None else None,
             notes_db_path=notes_db_path,
         )
         return UserRepoMeta(**saved)
+
+    @application.patch("/api/repos/{owner}/{repo}/category", response_model=UserRepoMeta)
+    async def update_repo_category(
+        owner: str, repo: str, payload: UpdateCategoryRequest
+    ) -> UserRepoMeta:
+        if not is_valid_category(payload.category):
+            raise HTTPException(
+                status_code=422, detail=f"无效的分类 key: {payload.category}"
+            )
+        repo_full_name = f"{owner}/{repo}"
+        saved = backend_db.upsert_repo_category(
+            repo_full_name=repo_full_name,
+            category=payload.category,
+            category_source="manual",
+            category_score=None,
+            force=True,
+            notes_db_path=notes_db_path,
+        )
+        return UserRepoMeta(**saved)
+
+    @application.get("/api/repos/{owner}/{repo}/similar", response_model=list[SimilarRepoItem])
+    async def get_similar_repos(
+        owner: str,
+        repo: str,
+        top_k: int = Query(default=5, ge=1, le=20),
+    ) -> list[SimilarRepoItem]:
+        repo_full_name = f"{owner}/{repo}"
+        items = find_similar_repos(
+            repo_full_name=repo_full_name,
+            top_k=top_k,
+            trending_db_path=trending_db_path,
+            notes_db_path=notes_db_path,
+        )
+        return [SimilarRepoItem(**it) for it in items]
+
+    @application.post("/api/classify/batch", response_model=BatchClassifyStatusResponse)
+    async def start_batch_classify(
+        payload: BatchClassifyRequest | None = None,
+    ) -> BatchClassifyStatusResponse:
+        req = payload or BatchClassifyRequest()
+        status = await classify_manager.start_batch(
+            embedding_client=embed_client,
+            summarizer=ai_summarizer,
+            scope=req.scope,
+            force=req.force,
+            llm_fallback=req.llm_fallback,
+            trending_db_path=trending_db_path,
+            notes_db_path=notes_db_path,
+        )
+        return BatchClassifyStatusResponse(**status)
+
+    @application.get(
+        "/api/classify/batch/status", response_model=BatchClassifyStatusResponse
+    )
+    async def get_batch_classify_status() -> BatchClassifyStatusResponse:
+        return BatchClassifyStatusResponse(**classify_manager.get_status())
+
+    @application.get("/api/search/semantic", response_model=SemanticSearchResponse)
+    async def semantic_search(
+        q: str = Query(..., min_length=1),
+        scope: str = Query(default="all"),
+        top_k: int = Query(default=20, ge=1, le=50),
+    ) -> SemanticSearchResponse:
+        norm_scope = scope if scope in ("all", "trending", "custom") else "all"
+        try:
+            items = await semantic_search_repos(
+                query=q,
+                embedding_client=embed_client,
+                scope=norm_scope,
+                top_k=top_k,
+                trending_db_path=trending_db_path,
+                notes_db_path=notes_db_path,
+            )
+        except EmbeddingConfigError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+        except EmbeddingServiceError as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+        return SemanticSearchResponse(
+            query=q.strip(),
+            total=len(items),
+            items=[SimilarRepoItem(**it) for it in items],
+        )
 
     @application.post(
         "/api/repos/{owner}/{repo}/summarize", response_model=RepoAISummary
@@ -238,6 +389,11 @@ def create_app(
             raise HTTPException(status_code=503, detail=str(exc)) from exc
         except AISummarizerServiceError as exc:
             raise HTTPException(status_code=502, detail=str(exc)) from exc
+        asyncio.create_task(
+            _trigger_background_classify(
+                scope="all", repo_names=[detail["repo"]["repo_full_name"]]
+            )
+        )
         return RepoAISummary(**summary)
 
     @application.post(
@@ -287,6 +443,8 @@ def create_app(
         lower = combined.lower()
         updated = "already up to date" not in lower and "already up-to-date" not in lower
         message = "已同步最新数据" if updated else "当前已是最新版本，无需更新"
+        if updated:
+            asyncio.create_task(_trigger_background_classify(scope="all"))
         return SyncResponse(
             success=True,
             updated=updated,
@@ -294,6 +452,167 @@ def create_app(
             available_dates=dates,
             message=message,
             git_output=combined,
+        )
+
+    @application.get("/api/custom-repos", response_model=CustomRepoListResponse)
+    async def list_custom_repos(
+        language: str | None = Query(default=None),
+        status: str | None = Query(default=None),
+        category: str | None = Query(default=None),
+        star_range: str | None = Query(default=None),
+        sort: str = Query(default="added_at"),
+        q: str | None = Query(default=None),
+    ) -> CustomRepoListResponse:
+        norm_language = (
+            None
+            if not language or not language.strip() or language.strip().lower() == "all"
+            else language.strip()
+        )
+        norm_status: str | None = None
+        if status and status.strip():
+            candidate = status.strip().lower()
+            if candidate != "all" and candidate not in backend_db.VALID_STATUSES:
+                raise HTTPException(
+                    status_code=422,
+                    detail=f"无效的 status 参数: {status}，可选值为 all, {', '.join(backend_db.VALID_STATUSES)}",
+                )
+            norm_status = candidate
+
+        merged = backend_db.get_merged_custom_repos_list(
+            language=norm_language,
+            status=norm_status,
+            category=category,
+            star_range=star_range,
+            sort_by=sort,
+            q=q,
+            notes_db_path=notes_db_path,
+        )
+        items = merged["items"]
+        return CustomRepoListResponse(
+            total=len(items),
+            languages=merged["languages"],
+            category_counts=merged.get("category_counts", {}),
+            items=items,
+        )
+
+    @application.post("/api/custom-repos", response_model=AddCustomRepoResponse)
+    async def add_custom_repo(
+        payload: AddCustomRepoRequest,
+    ) -> AddCustomRepoResponse:
+        try:
+            owner, repo = parse_github_repo_input(payload.repo_input)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+        try:
+            repo_meta = await repo_fetcher.fetch_repo(owner, repo)
+        except GitHubRepoNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except GitHubRepoRateLimitError as exc:
+            raise HTTPException(status_code=429, detail=str(exc)) from exc
+        except GitHubRepoServiceError as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+        saved_repo, created = backend_db.upsert_custom_repo(
+            repo_meta, notes_db_path=notes_db_path
+        )
+        canonical_name = saved_repo["repo_full_name"]
+
+        if (
+            payload.status is not None
+            or payload.custom_tags is not None
+            or payload.notes_markdown is not None
+        ):
+            existing_meta = backend_db.get_user_meta(
+                canonical_name, notes_db_path=notes_db_path
+            )
+            backend_db.upsert_user_meta(
+                repo_full_name=canonical_name,
+                status=payload.status or existing_meta["status"],
+                custom_tags=(
+                    payload.custom_tags
+                    if payload.custom_tags is not None
+                    else existing_meta["custom_tags"]
+                ),
+                notes_markdown=(
+                    payload.notes_markdown
+                    if payload.notes_markdown is not None
+                    else existing_meta["notes_markdown"]
+                ),
+                notes_db_path=notes_db_path,
+            )
+
+        merged_item = backend_db.get_merged_custom_repo_item(
+            canonical_name, notes_db_path=notes_db_path
+        )
+        assert merged_item is not None
+        message = (
+            f"已添加 {canonical_name} 到手动收藏"
+            if created
+            else f"{canonical_name} 已在手动收藏中，已刷新最新仓库信息"
+        )
+        asyncio.create_task(
+            _trigger_background_classify(scope="custom", repo_names=[canonical_name])
+        )
+        return AddCustomRepoResponse(
+            created=created,
+            message=message,
+            item=CustomRepoItem(**merged_item),
+        )
+
+    @application.post(
+        "/api/custom-repos/{owner}/{repo}/refresh", response_model=CustomRepoItem
+    )
+    async def refresh_custom_repo(owner: str, repo: str) -> CustomRepoItem:
+        repo_full_name = f"{owner}/{repo}"
+        existing = backend_db.get_custom_repo(
+            repo_full_name, notes_db_path=notes_db_path
+        )
+        if existing is None:
+            raise HTTPException(
+                status_code=404, detail=f"手动收藏中未找到仓库: {repo_full_name}"
+            )
+
+        try:
+            repo_meta = await repo_fetcher.fetch_repo(
+                existing["owner"], existing["name"]
+            )
+        except GitHubRepoNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except GitHubRepoRateLimitError as exc:
+            raise HTTPException(status_code=429, detail=str(exc)) from exc
+        except GitHubRepoServiceError as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+        saved_repo, _ = backend_db.upsert_custom_repo(
+            repo_meta, notes_db_path=notes_db_path
+        )
+        merged_item = backend_db.get_merged_custom_repo_item(
+            saved_repo["repo_full_name"], notes_db_path=notes_db_path
+        )
+        assert merged_item is not None
+        return CustomRepoItem(**merged_item)
+
+    @application.delete(
+        "/api/custom-repos/{owner}/{repo}", response_model=DeleteCustomRepoResponse
+    )
+    async def remove_custom_repo(
+        owner: str, repo: str
+    ) -> DeleteCustomRepoResponse:
+        repo_full_name = f"{owner}/{repo}"
+        existing = backend_db.get_custom_repo(
+            repo_full_name, notes_db_path=notes_db_path
+        )
+        if existing is None:
+            raise HTTPException(
+                status_code=404, detail=f"手动收藏中未找到仓库: {repo_full_name}"
+            )
+        canonical_name = existing["repo_full_name"]
+        deleted = backend_db.delete_custom_repo(
+            canonical_name, notes_db_path=notes_db_path
+        )
+        return DeleteCustomRepoResponse(
+            deleted=deleted, repo_full_name=canonical_name
         )
 
     return application
